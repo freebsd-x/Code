@@ -4,6 +4,8 @@
 #include "project.h"
 
 #include <cctype>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <string>
 #include <string_view>
 
@@ -11,6 +13,7 @@ namespace code {
 
 struct Commands {
     std::string build, run;
+    std::string install{};      // an app of FreeBSD-X's: its bundle.sh, as the SDK's starters have
     bool operator==(const Commands&) const = default;
 };
 
@@ -32,11 +35,20 @@ struct Commands {
     return {};
 }
 
-[[nodiscard]] inline Commands commandsFor(int top) {
-    bool meson = false, cargo = false, make = false, package = false, go = false, xapp = false;
+// Whether the folder's script puts its app in the launcher: a bundle.sh that runs, beside the app's .xapp.
+[[nodiscard]] inline bool installs(int top) {
+    struct stat st{};
+    if (::fstatat(top, "bundle.sh", &st, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISREG(st.st_mode) || !(st.st_mode & 0100)) return false;
+    for (const Item& item : itemsIn(top, ""))
+        if (item.folder && item.name.ends_with(".xapp")) return true;
+    return false;
+}
+
+[[nodiscard]] inline Commands builtAndRunBy(int top) {
+    bool meson = false, cargo = false, make = false, package = false, go = false;
     std::string python;
     for (const Item& item : itemsIn(top, "")) {
-        if (item.folder) { xapp = xapp || item.name.ends_with(".xapp"); continue; }
+        if (item.folder) continue;
         meson = meson || item.name == "meson.build", cargo = cargo || item.name == "Cargo.toml", go = go || item.name == "go.mod";
         make = make || item.name == "Makefile" || item.name == "makefile" || item.name == "GNUmakefile", package = package || item.name == "package.json";
         if (item.name == "main.py" || (python.empty() && item.name == "app.py")) python = item.name;
@@ -53,6 +65,12 @@ struct Commands {
     if (package) return {"npm run build", "npm start"};
     if (!python.empty()) return {"", "python3 " + python};
     return {};
+}
+
+[[nodiscard]] inline Commands commandsFor(int top) {
+    Commands c = builtAndRunBy(top);
+    if (installs(top)) c.install = "./bundle.sh";
+    return c;
 }
 
 // What's asked of the desktop: the command, and a last line that says how it ended. Longer

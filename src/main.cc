@@ -155,6 +155,7 @@ private:
     bool panel_ = false;                              // the build's panel below
     int panel_shows_ = 0;                             // 0 the output, 1 the problems
     Commands commands_;
+    bool installing_ = false;
     std::vector<Problem> problems_;
     std::string doing_;                               // "Building", "Running", or how it went
     bool failed_ = false;
@@ -423,19 +424,22 @@ private:
     }
 
     // ── Building and running ──
-    void run(bool then_run) {
+    enum class Task { Build, Run, Install };
+    void run(Task task) {
         XBusClient* bus = XApplication::getBus();
         if (!bus || !top_ || runner_.running()) return;
-        const std::string command = !then_run ? commands_.build : commands_.build.empty() ? commands_.run : commands_.build + " && " + commands_.run;
-        if ((then_run ? commands_.run : commands_.build).empty()) {
+        const std::string& last = task == Task::Build ? commands_.build : task == Task::Run ? commands_.run : commands_.install;
+        const std::string command = task == Task::Build || commands_.build.empty() ? last : commands_.build + " && " + last;
+        if (last.empty()) {
             setState([this] { panel_ = true; });
-            return say(tr(then_run ? "Type the command that runs it, below." : "Type the command that builds it, below."), true);
+            return say(tr(task == Task::Build ? "Type the command that builds it, below." : "Type the command that runs it, below."), true);
         }
         const std::string whole = wrapped(command, under_);
         if (whole.empty()) return say(tr("That command is too long."), true);
-        const auto go = [this, bus, whole, then_run] {
+        const auto go = [this, bus, whole, task] {
             saveAll();
-            setState([&] { panel_ = true, panel_shows_ = 0, problems_.clear(), failed_ = false, doing_ = tr(then_run ? "Running" : "Building"); });
+            setState([&] { panel_ = true, panel_shows_ = 0, problems_.clear(), failed_ = false, doing_ = tr(task == Task::Build ? "Building" : task == Task::Run ? "Running" : "Installing"); });
+            installing_ = task == Task::Install;
             output_->setText("");
             say("");
             runner_.start(*bus, whole);
@@ -467,6 +471,7 @@ private:
             if (!problems_.empty() && how > 0) panel_shows_ = 1;
             if (top_) tree_.read(top_.get());
         });
+        if (std::exchange(installing_, false) && how == 0) say(tr("Installed. It's in the launcher when the desktop next starts."));
     }
     void openProblem(const Problem& p) {
         // As the compiler printed it: from the build's folder, or from the top.
@@ -529,8 +534,9 @@ std::shared_ptr<Widget> Window::bar() {
         Button(tr("Save"), [this] { save(shown()); }).padding(8).enabled(d && d->edited),
         Fill(),
         Text(doing_).with([this](TextWidget& t) { t.setColor(failed_ ? ThemeRole::Danger : ThemeRole::TextSecondary); }),
-        Button(tr("Build"), [this] { run(false); }).padding(8).enabled(top_ && !busy),
-        Button(tr("Run"), [this] { run(true); }).padding(8).enabled(top_ && !busy),
+        Button(tr("Build"), [this] { run(Task::Build); }).padding(8).enabled(top_ && !busy),
+        Button(tr("Run"), [this] { run(Task::Run); }).padding(8).enabled(top_ && !busy),
+        when(!commands_.install.empty(), Button(tr("Install"), [this] { run(Task::Install); }).padding(8).enabled(!busy)),
         Button(tr("Stop"), [this] { if (XBusClient* bus = XApplication::getBus()) runner_.stop(*bus); }).padding(8).enabled(busy),
     }.gap(6).padding(8).cross(CrossAxisAlignment::Center);
     row->setBackgroundColor(ThemeRole::Surface);
@@ -762,8 +768,8 @@ bool Window::key(const InputMessage& e) {
         case 25: if (!ctrl) return false; showQuick(); return true;                   // Ctrl+P
         case 31: if (!ctrl) return false; shift ? saveAll() : save(d); return true;   // Ctrl+S, with Shift all
         case 33: if (!ctrl || !shift) return false; showFind(); return true;          // Ctrl+Shift+F
-        case 48: if (!ctrl || !shift) return false; run(false); return true;          // Ctrl+Shift+B
-        case 63: run(true); return true;                                              // F5
+        case 48: if (!ctrl || !shift) return false; run(Task::Build); return true;          // Ctrl+Shift+B
+        case 63: run(Task::Run); return true;                                              // F5
         case 17: if (!ctrl || !d) return false; close(active_); return true;          // Ctrl+W
         case 15: case 109: case 104: {                                                // Ctrl+Tab, Ctrl+Page Down and Up
             if (!ctrl || docs_.size() < 2) return false;

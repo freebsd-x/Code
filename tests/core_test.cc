@@ -300,6 +300,13 @@ TEST(Commands, ByTheFilesInTheFolder) {
     const Commands c = commandsFor(f.top);
     EXPECT_NE(c.build.find("ninja -C build"), std::string::npos);
     EXPECT_EQ(c.run, "./build/hello");
+    EXPECT_EQ(c.install, "") << "nothing here installs it";
+    ASSERT_EQ(::mkdirat(f.top, "Hello.xapp", 0755), 0);
+    f.put("bundle.sh", "#!/bin/sh\n");
+    ASSERT_EQ(::fchmodat(f.top, "bundle.sh", 0644, 0), 0);
+    EXPECT_EQ(commandsFor(f.top).install, "") << "a script that doesn't run";
+    ASSERT_EQ(::fchmodat(f.top, "bundle.sh", 0755, 0), 0);
+    EXPECT_EQ(commandsFor(f.top).install, "./bundle.sh");
     EXPECT_EQ(programIn("executable('a b; rm', 'x.cc')"), "") << "only a plain name goes into a command";
 }
 
