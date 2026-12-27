@@ -12,6 +12,7 @@
 #include "build_output.h"
 #include "commands.h"
 #include "edit_ops.h"
+#include "examples.h"
 #include "files.h"
 #include "project.h"
 #include "quick_open.h"
@@ -111,8 +112,18 @@ public:
             if (MediaFolder::isRevoked(m)) return takenBack();
             runner_.heard(m);
         });
+        // The SDK's examples: their folder is opened now, before the sandbox; read, and no more.
+        const char* sdk = std::getenv("FBX_SDK_DIR");
+        sdk_ = UniqueFd(::open(sdk && *sdk ? sdk : "/usr/local/share/freebsdx/sdk", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+        setState([this] { examples_ = examplesIn(sdk_.get()); });
+        AppSettings::load("under", [this](const std::string& v) { kept_under_ = v; });
         AppSettings::load("trusted", [this](const std::string& v) { trusted_ = v; });
-        MediaFolder::open(*bus, [this](MediaFolder::Got g) { gotFolder(std::move(g)); });
+        MediaFolder::open(*bus, [this](MediaFolder::Got g) {
+            // (An example's copy is a folder in the one that was given: the same one again.)
+            const size_t gap = kept_under_.find(' ');
+            const bool same = gap != std::string::npos && kept_under_.substr(0, gap) == idOf(g.folder);
+            gotFolder(std::move(g), same ? kept_under_.substr(gap + 1) : "");
+        });
     }
 
     bool key(const InputMessage& e);
@@ -122,6 +133,11 @@ private:
     // ── The state ──
     UniqueFd top_;                                    // the project's folder
     std::string folder_;                              // its path, to show
+    std::string under_;                               // which folder it is of the one given; "" : that one
+    std::string kept_under_;                          // as kept: the given one's id, a space, and it
+    UniqueFd sdk_;                                    // the SDK's folder, for the examples
+    std::vector<Example> examples_;
+    bool listing_ = false;                            // the examples are shown, with a project open
     Tree tree_;
     std::vector<DocPtr> docs_;
     size_t active_ = 0;
@@ -166,7 +182,24 @@ private:
             if (d->edited) return say(tr("Save or close the changed files first."), true);
         MediaFolder::choose(*bus, [this](MediaFolder::Got g) { gotFolder(std::move(g)); });
     }
-    void gotFolder(MediaFolder::Got g) {
+    // A copy of it, in a new folder of the one the person picks; then that's the project.
+    void openExample(const Example& e) {
+        XBusClient* bus = XApplication::getBus();
+        if (!bus) return;
+        for (const auto& d : docs_)
+            if (d->edited) return say(tr("Save or close the changed files first."), true);
+        say(trf("Choose where the new folder for {0} goes.", {e.name}));
+        MediaFolder::choose(*bus, [this, e](MediaFolder::Got g) {
+            if (!g.fd) return gotFolder(std::move(g));
+            const std::string copy = copyExample(sdk_.get(), e, g.fd.get());
+            const std::string why = copy.empty() ? words(errno) : "";
+            gotFolder(std::move(g), copy);
+            if (copy.empty()) return say(trf("Couldn't copy {0}: {1}", {e.name, why}), true);
+            for (const char* first : {"src/main.cc", "README.md"})
+                if (stampOf(top_.get(), first).size >= 0) return open(first);
+        });
+    }
+    void gotFolder(MediaFolder::Got g, const std::string& under = "") {
         if (g.cancelled) return;
         if (!g.fd) {
             if (!g.error.empty()) say(tr(g.error), true);
@@ -174,7 +207,11 @@ private:
         }
         forget();
         setState([&] {
-            top_ = std::move(g.fd), folder_ = g.folder;
+            top_ = std::move(g.fd), folder_ = g.folder, under_.clear();
+            // (Good for what's in it only, as the one it's opened from.)
+            if (UniqueFd in(under.empty() ? -1 : ::openat(top_.get(), under.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)); in)
+                top_ = std::move(in), folder_ += "/" + under, under_ = under;
+            AppSettings::save("under", under_.empty() ? "" : idOf(g.folder) + " " + under_);
             commands_ = commandsFor(top_.get());
             tree_.read(top_.get());
             note_.clear();
@@ -194,7 +231,7 @@ private:
         setState([this] {
             docs_.clear(), active_ = 0, in_field_ = nullptr, tree_.clear(), files_.clear(), hits_.clear(), searched_ = false;
             quick_ = false, naming_ = Naming::None, panel_ = false, problems_.clear(), doing_.clear(), failed_ = false;
-            top_ = UniqueFd(), folder_.clear();
+            top_ = UniqueFd(), folder_.clear(), listing_ = false;
         });
         (void)editor_->swapSession({});
         output_->setText("");
@@ -210,9 +247,10 @@ private:
         say(tr("The folder was taken back in Settings."), true);
     }
     // Its name in what Code remembers: paths don't fit there.
-    [[nodiscard]] std::string folderId() const {
+    [[nodiscard]] std::string folderId() const { return idOf(folder_); }
+    [[nodiscard]] static std::string idOf(const std::string& folder) {
         uint32_t h = 2166136261u;
-        for (const char c : folder_) h = (h ^ static_cast<unsigned char>(c)) * 16777619u;
+        for (const char c : folder) h = (h ^ static_cast<unsigned char>(c)) * 16777619u;
         char id[12];
         std::snprintf(id, sizeof id, "%08x", h);
         return id;
@@ -268,7 +306,7 @@ private:
                 if (in_field_) in_field_->kept = std::move(before);
                 in_field_ = next;
             }
-            active_ = at, quick_ = false;
+            active_ = at, quick_ = false, listing_ = false;
             tree_.openTo(docs_[at]->path);
             if (top_) tree_.read(top_.get());
         });
@@ -392,7 +430,7 @@ private:
             setState([this] { panel_ = true; });
             return say(tr(then_run ? "Type the command that runs it, below." : "Type the command that builds it, below."), true);
         }
-        const std::string whole = wrapped(command);
+        const std::string whole = wrapped(command, under_);
         if (whole.empty()) return say(tr("That command is too long."), true);
         const auto go = [this, bus, whole, then_run] {
             saveAll();
@@ -485,6 +523,7 @@ std::shared_ptr<Widget> Window::bar() {
     const DocPtr d = shown();
     auto row = Row{
         Button(tr("Open Folder"), [this] { choose(); }).padding(8),
+        Button(tr("Examples"), [this] { setState([this] { listing_ = !listing_; }); }).padding(8).enabled(!examples_.empty() && !folder_.empty()),
         Button(tr("Go to File"), [this] { showQuick(); }).padding(8).enabled(static_cast<bool>(top_)),
         Button(tr("Save"), [this] { save(shown()); }).padding(8).enabled(d && d->edited),
         Fill(),
@@ -503,6 +542,11 @@ std::shared_ptr<Widget> Window::firstPage() {
         Text(tr("Code"), TextRole::LargeTitle),
         Text(tr("Open a folder to work in. Code reads and writes in that folder only."), TextRole::Body),
         Button(tr("Open Folder"), [this] { choose(); }).padding(12),
+        when(!examples_.empty(), Text(tr("Or start from an example, a small app to change"), TextRole::BodyStrong).margin(12)),
+        each(examples_, [this](const Example& e) {
+            return Button(Column{ Text(e.name, TextRole::BodyStrong), Text(tr(e.what), TextRole::Caption) }.gap(2).cross(CrossAxisAlignment::Center), [this, e] { openExample(e); })
+                .padding(10).size(420, 0).label(e.name).key(e.folder);
+        }),
         Fill(),
     }.gap(12).cross(CrossAxisAlignment::Center), Fill() }.grow();
 }
@@ -680,7 +724,7 @@ std::shared_ptr<Widget> Window::statusBar() {
 
 std::shared_ptr<Widget> Window::build() {
     std::shared_ptr<Widget> middle;
-    if (folder_.empty()) {
+    if (folder_.empty() || listing_) {
         middle = firstPage();
     } else {
         std::vector<std::string> names;
@@ -710,8 +754,8 @@ bool Window::key(const InputMessage& e) {
     const auto caret = editor_->caret();
     switch (e.value_a_) {
         case 1:                                                                       // Esc
-            if (!quick_ && naming_ == Naming::None) return false;
-            setState([this] { quick_ = false, naming_ = Naming::None; });
+            if (!quick_ && !listing_ && naming_ == Naming::None) return false;
+            setState([this] { quick_ = listing_ = false, naming_ = Naming::None; });
             toText();
             return true;
         case 25: if (!ctrl) return false; showQuick(); return true;                   // Ctrl+P

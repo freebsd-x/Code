@@ -57,8 +57,11 @@ struct Commands {
 
 // What's asked of the desktop: the command, and a last line that says how it ended. Longer
 // than the desktop takes (`most`): "".
-[[nodiscard]] inline std::string wrapped(const std::string& command, size_t most = 191) {
-    std::string all = command + "\necho \"[ended $?]\"";
+[[nodiscard]] inline std::string wrapped(const std::string& command, const std::string& under = "", size_t most = 191) {
+    // (`under`: the project is that folder of the one Code was given.)
+    std::string in;
+    for (const char c : under) in += c == '\'' ? std::string("'\\''") : std::string(1, c);
+    std::string all = (under.empty() ? "" : "cd '" + in + "' || exit\n") + command + "\necho \"[ended $?]\"";
     return command.empty() || all.size() > most ? std::string() : all;
 }
 // How it ended, if that line is in `output`'s last part: 0 went well.

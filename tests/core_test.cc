@@ -1,6 +1,7 @@
 #include "../src/build_output.h"
 #include "../src/commands.h"
 #include "../src/edit_ops.h"
+#include "../src/examples.h"
 #include "../src/files.h"
 #include "../src/project.h"
 #include "../src/quick_open.h"
@@ -305,9 +306,36 @@ TEST(Commands, ByTheFilesInTheFolder) {
 TEST(Commands, TheEndIsSaidAndRead) {
     EXPECT_EQ(wrapped("make"), "make\necho \"[ended $?]\"");
     EXPECT_EQ(wrapped(""), "");
+    EXPECT_EQ(wrapped("make", "To'Do"), "cd 'To'\\''Do' || exit\nmake\necho \"[ended $?]\"");
     EXPECT_EQ(wrapped(std::string(200, 'x')), "");
     EXPECT_EQ(endedWith("ninja: done\n[ended 0]\n"), 0);
     EXPECT_EQ(endedWith("x\n[ended 127]\n"), 127);
     EXPECT_EQ(endedWith("killed"), -1);
     EXPECT_EQ(endedWith("[ended "), -1);
+}
+
+// ── The examples ──
+
+TEST(Examples, CopiedWholeNeverOverAnother) {
+    const Disk sdk, mine;
+    (void)makeNew(sdk.top, "examples", true), (void)makeNew(sdk.top, "examples/todo", true), (void)makeNew(sdk.top, "examples/todo/src", true);
+    (void)makeNew(sdk.top, "examples/todo/build", true);
+    sdk.put("examples/todo/src/main.cc", "int main() {}\n"), sdk.put("examples/todo/build/x.o", "x"), sdk.put("examples/todo/bundle.sh", "#!/bin/sh\n");
+    ASSERT_EQ(::fchmodat(sdk.top, "examples/todo/bundle.sh", 0555, 0), 0);
+    sdk.put("examples/list.txt", "# a note\nexamples/todo|To Do|A list\n../../etc|Bad|x\n/etc|Bad|x\nbroken\n");
+    const auto list = examplesIn(sdk.top);
+    ASSERT_EQ(list.size(), 1u);
+    EXPECT_EQ(list[0].name, "To Do");
+    EXPECT_EQ(list[0].what, "A list");
+    EXPECT_EQ(copyExample(sdk.top, list[0], mine.top), "ToDo");
+    EXPECT_EQ(mine.get("ToDo/src/main.cc"), "int main() {}\n");
+    EXPECT_EQ(mine.get("ToDo/build/x.o"), "(none)");
+    struct stat st{};
+    ASSERT_EQ(::fstatat(mine.top, "ToDo/bundle.sh", &st, 0), 0);
+    EXPECT_EQ(st.st_mode & 0777, 0755u) << "it must run, and be one that can be changed";
+    mine.put("ToDo/src/main.cc", "mine");
+    EXPECT_EQ(copyExample(sdk.top, list[0], mine.top), "ToDo-2");
+    EXPECT_EQ(mine.get("ToDo/src/main.cc"), "mine");
+    EXPECT_EQ(copyExample(sdk.top, {"examples/none", "None", ""}, mine.top), "") << "nothing to copy";
+    EXPECT_TRUE(examplesIn(-1).empty());
 }
