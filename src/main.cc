@@ -70,6 +70,7 @@ public:
     Window() {
         editor_ = std::make_shared<MultilineTextInputWidget>();
         editor_->setFontSize(13);
+        editor_->setAutofocus(true);                  // (the first file opened puts it in the window)
         editor_->setTabText("    ");
         editor_->setAutoIndent(true);
         editor_->setLineNumbers(true);
@@ -253,8 +254,10 @@ private:
             const size_t caret = std::min(start + static_cast<size_t>(std::max(column, 1) - 1), lineEnd(t, start));
             editor_->select(caret, caret);
         }
-        editor_->focus();
+        toText();
     }
+    // The keyboard goes to the text: after the window has it (the first file opened puts it there).
+    void toText() { XApplication::post([this] { if (shown()) editor_->focus(); }); }
     void show(size_t at) {
         if (at >= docs_.size()) return;
         setState([&] {
@@ -495,13 +498,13 @@ std::shared_ptr<Widget> Window::bar() {
 }
 
 std::shared_ptr<Widget> Window::firstPage() {
-    return Column{
+    return Row{ Fill(), Column{
         Fill(),
         Text(tr("Code"), TextRole::LargeTitle),
         Text(tr("Open a folder to work in. Code reads and writes in that folder only."), TextRole::Body),
         Button(tr("Open Folder"), [this] { choose(); }).padding(12),
         Fill(),
-    }.gap(12).grow().cross(CrossAxisAlignment::Center);
+    }.gap(12).cross(CrossAxisAlignment::Center), Fill() }.grow();
 }
 
 std::shared_ptr<Widget> Window::fileList() {
@@ -537,6 +540,7 @@ std::shared_ptr<Widget> Window::fileList() {
         name_field_ = std::make_shared<TextInputWidget>(new_name_);
         name_field_->setPlaceholder(tr(naming_ == Naming::Folder ? "The folder's name" : "The file's name"));
         name_field_->setPadding(8);
+        name_field_->setFlexGrow(1);
         name_field_->setAutofocus(true);
         name_field_->setOnChanged([this](const std::string& t) { new_name_ = t; });
         name_field_->setOnSubmit([this](const std::string&) { named(); });
@@ -547,7 +551,7 @@ std::shared_ptr<Widget> Window::fileList() {
             Button("+", [this] { askName(Naming::File, shown() ? folderOf(shown()->path) : ""); }).padding(6).label(tr("New File")),
         }.padding(8).cross(CrossAxisAlignment::Center),
         when(naming_ != Naming::None, Column{
-            name_field_,
+            Row{ name_field_ },
             Row{ Button(tr("Cancel"), [this] { setState([this] { naming_ = Naming::None; }); }).padding(6),
                  Button(tr(naming_ == Naming::Rename ? "Rename" : "Create"), [this] { named(); }).padding(6) }.gap(6),
         }.gap(6).padding(8)),
@@ -560,6 +564,7 @@ std::shared_ptr<Widget> Window::findList() {
         find_field_ = std::make_shared<TextInputWidget>(wanted_);
         find_field_->setPlaceholder(tr("Text to find in every file"));
         find_field_->setPadding(8);
+        find_field_->setFlexGrow(1);
         find_field_->setAutofocus(true);
         find_field_->setOnChanged([this](const std::string& t) { wanted_ = t; });
         find_field_->setOnSubmit([this](const std::string&) { find(); });
@@ -577,7 +582,7 @@ std::shared_ptr<Widget> Window::findList() {
     list->setAccessibilityLabel(tr("Where the text is"));
     list->setOnOpen([this](size_t i) { if (i < hits_.size()) { const Hit h = hits_[i]; open(h.path, h.line, h.column); } });
     return Column{
-        Column{ find_field_ }.padding(8),
+        Row{ find_field_ }.padding(8),
         when(searched_, Text(hits_.empty() ? tr("Not found") : trf("{0} found", {std::to_string(hits_.size())}), TextRole::Caption).margin(8)),
         Scroll(list).grow().key("hits"),
     }.grow();
@@ -615,7 +620,8 @@ std::shared_ptr<Widget> Window::quickList() {
     list->setPlain(true);
     list->setCurrent(0);
     list->setOnOpen([this, found](size_t i) { if (i < found->size()) open((*found)[i].path); });
-    auto all = Column{ quick_field_, Scroll(list).size(0, 220).key("quick") }.gap(8).padding(10);
+    quick_field_->setFlexGrow(1);
+    auto all = Column{ Row{ quick_field_ }, Scroll(list).size(0, 220).key("quick") }.gap(8).padding(10);
     all->setBackgroundColor(ThemeRole::SurfaceRaised);
     return all;
 }
@@ -682,10 +688,10 @@ std::shared_ptr<Widget> Window::build() {
         middle = Row{
             sidePanel(),
             Column{
-                when(!docs_.empty(), of(std::make_shared<TabBarWidget>(names, static_cast<int>(active_), [this](int i) { show(static_cast<size_t>(i)), editor_->focus(); },
+                when(!docs_.empty(), of(std::make_shared<TabBarWidget>(names, static_cast<int>(active_), [this](int i) { show(static_cast<size_t>(i)), toText(); },
                                                                        [this](int i) { close(static_cast<size_t>(i)); }))),
                 when(quick_, of(quickList())),
-                docs_.empty() ? std::shared_ptr<Widget>(Column{ Fill(), Text(tr("Choose a file, or press Ctrl+P and type its name."), TextRole::Body), Fill() }.grow().cross(CrossAxisAlignment::Center))
+                docs_.empty() ? std::shared_ptr<Widget>(Row{ Fill(), Column{ Fill(), Text(tr("Choose a file, or press Ctrl+P and type its name."), TextRole::Body), Fill() }, Fill() }.grow())
                               : std::shared_ptr<Widget>(editor_scroll_),
                 when(panel_, of(buildPanel())),
             }.grow(),
@@ -706,7 +712,7 @@ bool Window::key(const InputMessage& e) {
         case 1:                                                                       // Esc
             if (!quick_ && naming_ == Naming::None) return false;
             setState([this] { quick_ = false, naming_ = Naming::None; });
-            if (d) editor_->focus();
+            toText();
             return true;
         case 25: if (!ctrl) return false; showQuick(); return true;                   // Ctrl+P
         case 31: if (!ctrl) return false; shift ? saveAll() : save(d); return true;   // Ctrl+S, with Shift all
