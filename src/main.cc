@@ -1,0 +1,752 @@
+// Code: a code editor. A folder opened as a project, its files in tabs, found by name and by
+// text, built and run from the window.
+//
+// The window is one Component: build() says what it shows for the state below, and setState()
+// changes that. The editing field is kept in a member; there is one, and the tab shown has its
+// text, caret and undo in it (Doc::kept has the others').
+//
+// The app is sandboxed. The folder is picked in the desktop's own chooser (media_folder.h),
+// which hands over a descriptor good for that folder only, and Settings can take it back.
+// What's built and run goes through runner.h.
+
+#include "build_output.h"
+#include "commands.h"
+#include "edit_ops.h"
+#include "files.h"
+#include "project.h"
+#include "quick_open.h"
+#include "runner.h"
+#include "tree.h"
+
+#include <xkit/app_settings.h>
+#include <xkit/application.h>
+#include <xkit/component.h>
+#include <xkit/dialog.h>
+#include <xkit/list_view.h>
+#include <xkit/media_folder.h>
+#include <xkit/menu.h>
+#include <xkit/syntax.h>
+#include <xkit/translator.h>
+#include <xkit/ui.h>
+#include <shared/logger.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstring>
+#include <functional>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace fbx::xkit;
+using namespace fbx::xkit::ui;
+using fbx::shared::InputEventType;
+using fbx::shared::InputMessage;
+using fbx::xserver::UniqueFd;
+
+namespace code {
+
+namespace {
+
+struct Doc {
+    std::string path;                                 // from the project's top
+    std::string saved;                                // what's on the disk, as far as we know
+    Stamp stamp;                                      // the file as it was then
+    bool edited = false, dropped = false;             // (dropped: "Don't Save" while closing)
+    syntax::Language language = syntax::Language::None;
+    MultilineTextInputWidget::Session kept;           // while another tab shows
+};
+using DocPtr = std::shared_ptr<Doc>;
+
+constexpr size_t kMostOutput = 1u << 20;             // of what a build prints, the end is kept
+
+std::string words(int error) { return std::strerror(error); }
+
+}  // namespace
+
+class Window : public Component {
+public:
+    Window() {
+        editor_ = std::make_shared<MultilineTextInputWidget>();
+        editor_->setFontSize(13);
+        editor_->setTabText("    ");
+        editor_->setAutoIndent(true);
+        editor_->setLineNumbers(true);
+        editor_->setWrap(false);
+        editor_->setAccessibilityLabel(tr("The file's text"));
+        editor_->setOnCaret([this](MultilineTextInputWidget::Caret) { setState([] {}); });
+        editor_->setOnChanged([this](const std::string& text) {
+            const DocPtr d = shown();
+            if (!d) return;
+            setState([&] { d->edited = text != d->saved; });
+        });
+        editor_scroll_ = std::make_shared<ScrollViewWidget>(editor_);
+        editor_scroll_->setFlexGrow(1);
+        editor_scroll_->setFills(true);
+
+        output_ = std::make_shared<MultilineTextInputWidget>();
+        output_->setReadOnly(true);
+        output_->setFontSize(12);
+        output_->setAccessibilityLabel(tr("What the build printed"));
+        output_scroll_ = std::make_shared<ScrollViewWidget>(output_);
+        output_scroll_->setFlexGrow(1);
+        output_scroll_->setFills(true);
+
+        runner_.printed = [this](std::string_view text) { heard(text); };
+        runner_.ended = [this] { finished(); };
+        runner_.refused = [this] { say(tr("The desktop didn't start it. Open the folder again."), true); };
+    }
+    ~Window() override {
+        stop_looking_ = true;
+        if (looking_.joinable()) looking_.join();
+    }
+
+    // Once the window is there.
+    void start() {
+        XBusClient* bus = XApplication::getBus();
+        if (!bus) return;
+        bus->OnBroadcast([this](const fbx::shared::XBusMessage& m) {
+            if (MediaFolder::isRevoked(m)) return takenBack();
+            runner_.heard(m);
+        });
+        AppSettings::load("trusted", [this](const std::string& v) { trusted_ = v; });
+        MediaFolder::open(*bus, [this](MediaFolder::Got g) { gotFolder(std::move(g)); });
+    }
+
+    bool key(const InputMessage& e);
+    void closing();
+
+private:
+    // ── The state ──
+    UniqueFd top_;                                    // the project's folder
+    std::string folder_;                              // its path, to show
+    Tree tree_;
+    std::vector<DocPtr> docs_;
+    size_t active_ = 0;
+    DocPtr in_field_;                                 // whose text the field has
+    std::vector<std::string> files_;                  // every file's path, for "open by name"
+    enum class Side { Files, Find } side_ = Side::Files;
+    std::string wanted_;                              // the text to find in every file
+    std::vector<Hit> hits_;
+    bool searched_ = false;
+    bool quick_ = false;                              // the "open by name" list is there
+    std::string quick_text_;
+    enum class Naming { None, File, Folder, Rename } naming_ = Naming::None;
+    std::string naming_in_, new_name_;                // the folder it goes in (Rename: what's renamed)
+    bool panel_ = false;                              // the build's panel below
+    int panel_shows_ = 0;                             // 0 the output, 1 the problems
+    Commands commands_;
+    std::vector<Problem> problems_;
+    std::string doing_;                               // "Building", "Running", or how it went
+    bool failed_ = false;
+    std::string note_;
+    bool note_bad_ = false;
+    std::string trusted_;                             // folders whose build may run, by their hashes
+
+    std::shared_ptr<MultilineTextInputWidget> editor_, output_;
+    std::shared_ptr<ScrollViewWidget> editor_scroll_, output_scroll_;
+    std::shared_ptr<TextInputWidget> quick_field_, name_field_, find_field_;
+    Runner runner_;
+    std::thread looking_;
+    std::atomic<bool> stop_looking_{false};
+
+    [[nodiscard]] DocPtr shown() const { return active_ < docs_.size() ? docs_[active_] : nullptr; }
+    [[nodiscard]] const std::string& textOf(const DocPtr& d) const { return d == in_field_ ? editor_->text() : d->kept.edit.text; }
+    void say(std::string text, bool bad = false) {
+        setState([&] { note_ = std::move(text), note_bad_ = bad; });
+    }
+
+    // ── The folder ──
+    void choose() {
+        XBusClient* bus = XApplication::getBus();
+        if (!bus) return;
+        for (const auto& d : docs_)
+            if (d->edited) return say(tr("Save or close the changed files first."), true);
+        MediaFolder::choose(*bus, [this](MediaFolder::Got g) { gotFolder(std::move(g)); });
+    }
+    void gotFolder(MediaFolder::Got g) {
+        if (g.cancelled) return;
+        if (!g.fd) {
+            if (!g.error.empty()) say(tr(g.error), true);
+            return;
+        }
+        forget();
+        setState([&] {
+            top_ = std::move(g.fd), folder_ = g.folder;
+            commands_ = commandsFor(top_.get());
+            tree_.read(top_.get());
+            note_.clear();
+        });
+        XApplication::setTitle(nameOf(folder_) + " — " + tr("Code"));
+        AppSettings::load("build." + folderId(), [this](const std::string& v) { setState([&] { commands_.build = v; }); });
+        AppSettings::load("run." + folderId(), [this](const std::string& v) { setState([&] { commands_.run = v; }); });
+        lookAt([this](int top) {
+            std::vector<std::string> all;
+            filesIn(top, "", all, 20000, &stop_looking_);
+            XApplication::post([this, all = std::move(all)]() mutable { setState([&] { files_ = std::move(all); }); });
+        });
+        LOG_INFO("Code: opened a folder");
+    }
+    void forget() {
+        endLooking();
+        setState([this] {
+            docs_.clear(), active_ = 0, in_field_ = nullptr, tree_.clear(), files_.clear(), hits_.clear(), searched_ = false;
+            quick_ = false, naming_ = Naming::None, panel_ = false, problems_.clear(), doing_.clear(), failed_ = false;
+            top_ = UniqueFd(), folder_.clear();
+        });
+        (void)editor_->swapSession({});
+        output_->setText("");
+        XApplication::setTitle(tr("Code"));
+    }
+    // In Settings. What isn't saved stays on the screen to be copied; nothing can be written any more.
+    void takenBack() {
+        endLooking();
+        setState([this] {
+            top_ = UniqueFd();
+            tree_.clear(), files_.clear(), quick_ = false, naming_ = Naming::None;
+        });
+        say(tr("The folder was taken back in Settings."), true);
+    }
+    // Its name in what Code remembers: paths don't fit there.
+    [[nodiscard]] std::string folderId() const {
+        uint32_t h = 2166136261u;
+        for (const char c : folder_) h = (h ^ static_cast<unsigned char>(c)) * 16777619u;
+        char id[12];
+        std::snprintf(id, sizeof id, "%08x", h);
+        return id;
+    }
+    void endLooking() {
+        stop_looking_ = true;
+        if (looking_.joinable()) looking_.join();
+        stop_looking_ = false;
+    }
+    // Reads many files, beside the window; the one before it is ended.
+    void lookAt(std::function<void(int top)> work) {
+        endLooking();
+        const int top = ::openat(top_.get(), ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (top < 0) return;
+        looking_ = std::thread([top, work = std::move(work)] {
+            work(top);
+            ::close(top);
+        });
+    }
+
+    // ── The files ──
+    void open(const std::string& path, int line = 0, int column = 1) {
+        size_t at = 0;
+        while (at < docs_.size() && docs_[at]->path != path) ++at;
+        if (at == docs_.size()) {
+            auto d = std::make_shared<Doc>();
+            d->path = path;
+            d->stamp = stampOf(top_.get(), path);
+            if (!readText(top_.get(), path, d->saved)) return say(trf("{0} can't be shown as text.", {nameOf(path)}), true);
+            d->kept.edit.text = d->saved;
+            d->language = syntax::languageOf(path, d->saved);
+            docs_.push_back(std::move(d));
+        }
+        show(at);
+        if (line > 0) {
+            const std::string& t = editor_->text();
+            size_t start = 0;
+            for (int l = 1; l < line && start < t.size(); ++l) start = std::min(lineEnd(t, start) + 1, t.size());
+            const size_t caret = std::min(start + static_cast<size_t>(std::max(column, 1) - 1), lineEnd(t, start));
+            editor_->select(caret, caret);
+        }
+        editor_->focus();
+    }
+    void show(size_t at) {
+        if (at >= docs_.size()) return;
+        setState([&] {
+            const DocPtr next = docs_[at];
+            if (next != in_field_) {
+                auto before = editor_->swapSession(std::move(next->kept));
+                next->kept = {};
+                if (in_field_) in_field_->kept = std::move(before);
+                in_field_ = next;
+            }
+            active_ = at, quick_ = false;
+            tree_.openTo(docs_[at]->path);
+            if (top_) tree_.read(top_.get());
+        });
+        colour();
+    }
+    void colour() {
+        const DocPtr d = shown();
+        if (!d || d->language == syntax::Language::None) return editor_->setHighlighter(nullptr);
+        editor_->setHighlighter([l = d->language](uint32_t state, std::string_view line, std::vector<TextSpan>& out) { return syntax::colour(l, state, line, out); });
+    }
+    void close(size_t at) {
+        if (at >= docs_.size()) return;
+        const DocPtr d = docs_[at];
+        const auto remove = [this, d] {
+            const auto it = std::find(docs_.begin(), docs_.end(), d);
+            if (it == docs_.end()) return;
+            const auto i = static_cast<size_t>(it - docs_.begin());
+            if (docs_.size() == 1) {
+                (void)editor_->swapSession({});
+                setState([this] { docs_.clear(), active_ = 0, in_field_ = nullptr; });
+                return;
+            }
+            if (i == active_) show(i + 1 < docs_.size() ? i + 1 : i - 1);
+            setState([&] {
+                docs_.erase(docs_.begin() + static_cast<std::ptrdiff_t>(i));
+                if (active_ > i) --active_;
+            });
+        };
+        if (!d->edited) return remove();
+        show(at);
+        askToSave(d, remove, remove);
+    }
+    void askToSave(const DocPtr& d, std::function<void()> dropped, std::function<void()> saved) {
+        Dialog::show(trf("Save changes to {0}?", {nameOf(d->path)}), tr("Your changes are lost if you don't save them."),
+                     {{tr("Don't Save"), std::move(dropped)}, {tr("Cancel"), nullptr}, {tr("Save"), [this, d, saved] { save(d, saved); }, true}});
+    }
+    void save(const DocPtr& d, std::function<void()> then = nullptr) {
+        if (!d) return;
+        if (!top_) return say(tr("Open the folder again to save."), true);
+        const auto write = [this, d, then] {
+            const std::string text = textOf(d);
+            if (!saveText(top_.get(), d->path, text)) return say(trf("Couldn't save {0}: {1}", {nameOf(d->path), words(errno)}), true);
+            setState([&] { d->saved = text, d->edited = false, d->stamp = stampOf(top_.get(), d->path); });
+            if (d->path == "meson.build") setState([this] { if (const Commands c = commandsFor(top_.get()); commands_.run.empty()) commands_.run = c.run; });
+            say(trf("Saved {0}", {nameOf(d->path)}));
+            if (then) then();
+        };
+        if (stampOf(top_.get(), d->path) == d->stamp) return write();
+        Dialog::show(trf("{0} was changed by another program", {nameOf(d->path)}), tr("Saving puts your text in place of what's in the file now."),
+                     {{tr("Save anyway"), write}, {tr("Cancel"), nullptr, true}});
+    }
+    void saveAll() {
+        for (const auto& d : docs_)
+            if (d->edited) save(d);
+    }
+
+    // ── New, rename, delete ──
+    void askName(Naming what, const std::string& where) {
+        name_field_ = nullptr;
+        setState([&] {
+            naming_ = what, naming_in_ = where, side_ = Side::Files;
+            new_name_ = what == Naming::Rename ? nameOf(where) : "";
+            if (what != Naming::Rename && !where.empty() && !tree_.isOpen(where)) tree_.toggle(where), tree_.read(top_.get());
+        });
+    }
+    void named() {
+        if (!top_) return;
+        const std::string wrong = wrongName(new_name_);
+        if (!wrong.empty()) return say(tr(wrong), true);
+        const Naming what = naming_;
+        const std::string path = joined(what == Naming::Rename ? folderOf(naming_in_) : naming_in_, new_name_);
+        const bool ok = what == Naming::Rename ? path == naming_in_ || rename(top_.get(), naming_in_, path) : makeNew(top_.get(), path, what == Naming::Folder);
+        if (!ok) return say(errno == EEXIST ? trf("There is a {0} already.", {new_name_}) : words(errno), true);
+        setState([&] {
+            if (what == Naming::Rename) {
+                tree_.renamed(naming_in_, path);
+                for (const auto& d : docs_)
+                    if (d->path == naming_in_ || d->path.starts_with(naming_in_ + "/")) d->path = path + d->path.substr(naming_in_.size());
+            }
+            naming_ = Naming::None, note_.clear();
+            tree_.read(top_.get());
+        });
+        listFiles();
+        if (what == Naming::File) open(path);
+    }
+    void remove(const Entry& row) {
+        Dialog::show(trf("Delete {0}?", {nameOf(row.path)}), tr(row.folder ? "The folder and everything in it is deleted. This can't be undone." : "The file is deleted. This can't be undone."),
+                     {{tr("Cancel"), nullptr, true}, {tr("Delete"), [this, row] {
+                         if (!top_) return;
+                         if (!removeAll(top_.get(), row.path)) say(trf("Couldn't delete {0}: {1}", {nameOf(row.path), words(errno)}), true);
+                         for (size_t i = docs_.size(); i-- > 0;)
+                             if (docs_[i]->path == row.path || docs_[i]->path.starts_with(row.path + "/")) docs_[i]->edited = false, close(i);
+                         setState([this] { tree_.read(top_.get()); });
+                         listFiles();
+                     }}});
+    }
+    void listFiles() {
+        lookAt([this](int top) {
+            std::vector<std::string> all;
+            filesIn(top, "", all, 20000, &stop_looking_);
+            XApplication::post([this, all = std::move(all)]() mutable { setState([&] { files_ = std::move(all); }); });
+        });
+    }
+
+    // ── Text in every file ──
+    void find() {
+        if (!top_ || wanted_.empty()) return;
+        lookAt([this, wanted = Wanted{wanted_}](int top) {
+            auto hits = findInProject(top, wanted, 2000, &stop_looking_);
+            if (stop_looking_) return;
+            XApplication::post([this, hits = std::move(hits)]() mutable { setState([&] { hits_ = std::move(hits), searched_ = true; }); });
+        });
+    }
+
+    // ── Building and running ──
+    void run(bool then_run) {
+        XBusClient* bus = XApplication::getBus();
+        if (!bus || !top_ || runner_.running()) return;
+        const std::string command = !then_run ? commands_.build : commands_.build.empty() ? commands_.run : commands_.build + " && " + commands_.run;
+        if ((then_run ? commands_.run : commands_.build).empty()) {
+            setState([this] { panel_ = true; });
+            return say(tr(then_run ? "Type the command that runs it, below." : "Type the command that builds it, below."), true);
+        }
+        const std::string whole = wrapped(command);
+        if (whole.empty()) return say(tr("That command is too long."), true);
+        const auto go = [this, bus, whole, then_run] {
+            saveAll();
+            setState([&] { panel_ = true, panel_shows_ = 0, problems_.clear(), failed_ = false, doing_ = tr(then_run ? "Running" : "Building"); });
+            output_->setText("");
+            say("");
+            runner_.start(*bus, whole);
+        };
+        // A build runs what the project's authors wrote: asked once for each folder.
+        if (trusted_.find(folderId()) != std::string::npos) return go();
+        Dialog::show(trf("Do you trust the authors of {0}?", {nameOf(folder_)}),
+                     tr("Building and running it starts programs from this folder, which can do whatever you can. Reading and editing its files doesn't need this."),
+                     {{tr("Cancel"), nullptr, true}, {tr("Trust and Go On"), [this, go] {
+                         trusted_ = (folderId() + " " + trusted_).substr(0, 207);         // (the newest 23)
+                         AppSettings::save("trusted", trusted_);
+                         go();
+                     }}});
+    }
+    void heard(std::string_view text) {
+        std::string all = output_->text() + plain(text);
+        if (all.size() > kMostOutput) all.erase(0, all.find('\n', all.size() - kMostOutput) + 1);
+        output_->setText(std::move(all));
+        setState([] {});
+    }
+    void finished() {
+        const int how = endedWith(output_->text());
+        Count count;
+        auto problems = problemsIn(output_->text(), &count);
+        setState([&] {
+            problems_ = std::move(problems);
+            failed_ = how != 0;
+            doing_ = how == 0 ? tr("Done") : how < 0 ? tr("Stopped") : count.errors > 0 ? trf("Failed: {0} errors", {std::to_string(count.errors)}) : trf("Failed ({0})", {std::to_string(how)});
+            if (!problems_.empty() && how > 0) panel_shows_ = 1;
+            if (top_) tree_.read(top_.get());
+        });
+    }
+    void openProblem(const Problem& p) {
+        // As the compiler printed it: from the build's folder, or from the top.
+        for (const char* from : {"build", ""})
+            if (const std::string path = placed(from, p.file); !path.empty() && stampOf(top_.get(), path).size >= 0) return open(path, p.line, p.column);
+        say(trf("{0} isn't in this folder.", {p.file}), true);
+    }
+
+    // ── Editing for code ──
+    void put(const Changed& now) {
+        const std::string& was = editor_->text();
+        // Only the part that's different is replaced: undo takes back that much.
+        size_t head = 0, tail = 0;
+        const size_t least = std::min(was.size(), now.text.size());
+        while (head < least && was[head] == now.text[head]) ++head;
+        while (tail < least - head && was[was.size() - 1 - tail] == now.text[now.text.size() - 1 - tail]) ++tail;
+        if (head + tail < was.size() || head + tail < now.text.size())
+            editor_->replaceRange(head, was.size() - tail, now.text.substr(head, now.text.size() - head - tail));
+        editor_->select(now.from, now.to);
+    }
+
+    // ── What the window shows ──
+    std::shared_ptr<Widget> build() override;
+    std::shared_ptr<Widget> firstPage();
+    std::shared_ptr<Widget> bar();
+    std::shared_ptr<Widget> sidePanel();
+    std::shared_ptr<Widget> fileList();
+    std::shared_ptr<Widget> findList();
+    std::shared_ptr<Widget> quickList();
+    std::shared_ptr<Widget> buildPanel();
+    std::shared_ptr<Widget> statusBar();
+
+public:
+    void showQuick() {
+        if (!top_) return;
+        quick_field_ = nullptr;
+        setState([this] { quick_ = true, quick_text_.clear(); });
+    }
+    void showFind() {
+        const auto c = editor_->caret();
+        const size_t b = std::min(c.anchor, c.cursor), e = std::min(std::max(c.anchor, c.cursor), editor_->text().size());
+        find_field_ = nullptr;
+        setState([&] {
+            side_ = Side::Find;
+            if (e > b && e - b < 200 && editor_->text().find('\n', b) >= e) wanted_ = editor_->text().substr(b, e - b);
+        });
+        find();
+    }
+};
+
+// ── The parts ─────────────────────────────────────────────────────────────────
+
+std::shared_ptr<Widget> Window::bar() {
+    const bool busy = runner_.running();
+    const DocPtr d = shown();
+    auto row = Row{
+        Button(tr("Open Folder"), [this] { choose(); }).padding(8),
+        Button(tr("Go to File"), [this] { showQuick(); }).padding(8).enabled(static_cast<bool>(top_)),
+        Button(tr("Save"), [this] { save(shown()); }).padding(8).enabled(d && d->edited),
+        Fill(),
+        Text(doing_).with([this](TextWidget& t) { t.setColor(failed_ ? ThemeRole::Danger : ThemeRole::TextSecondary); }),
+        Button(tr("Build"), [this] { run(false); }).padding(8).enabled(top_ && !busy),
+        Button(tr("Run"), [this] { run(true); }).padding(8).enabled(top_ && !busy),
+        Button(tr("Stop"), [this] { if (XBusClient* bus = XApplication::getBus()) runner_.stop(*bus); }).padding(8).enabled(busy),
+    }.gap(6).padding(8).cross(CrossAxisAlignment::Center);
+    row->setBackgroundColor(ThemeRole::Surface);
+    return row;
+}
+
+std::shared_ptr<Widget> Window::firstPage() {
+    return Column{
+        Fill(),
+        Text(tr("Code"), TextRole::LargeTitle),
+        Text(tr("Open a folder to work in. Code reads and writes in that folder only."), TextRole::Body),
+        Button(tr("Open Folder"), [this] { choose(); }).padding(12),
+        Fill(),
+    }.gap(12).grow().cross(CrossAxisAlignment::Center);
+}
+
+std::shared_ptr<Widget> Window::fileList() {
+    auto list = std::make_shared<ListViewWidget>();
+    std::vector<ListRow> rows;
+    const DocPtr d = shown();
+    size_t current = ListViewWidget::kNone;
+    for (const Entry& r : tree_.rows()) {
+        ListRow row;
+        row.text = std::string(static_cast<size_t>(r.depth) * 4, ' ') + (r.folder ? (r.open ? "▾ " : "▸ ") : "   ") + nameOf(r.path);
+        if (d && d->path == r.path) current = rows.size();
+        rows.push_back(std::move(row));
+    }
+    list->setRows(std::move(rows));
+    list->setPlain(true);
+    list->setCurrent(current);
+    list->setAccessibilityLabel(tr("The folder's files"));
+    list->setOnOpen([this](size_t i) {
+        if (i >= tree_.rows().size()) return;
+        const Entry r = tree_.rows()[i];
+        if (r.folder) setState([&] { tree_.toggle(r.path), tree_.read(top_.get()); });
+        else open(r.path);
+    });
+    list->setOnMenu([this](size_t i, float x, float y) {
+        if (i >= tree_.rows().size()) return;
+        const Entry r = tree_.rows()[i];
+        const std::string in = r.folder ? r.path : folderOf(r.path);
+        Menu::showAt(x, y, {{tr("New File"), [this, in] { askName(Naming::File, in); }}, {tr("New Folder"), [this, in] { askName(Naming::Folder, in); }}, MenuItem::sep(),
+                            {tr("Rename"), [this, r] { askName(Naming::Rename, r.path); }}, {tr("Delete"), [this, r] { remove(r); }}});
+    });
+
+    if (naming_ != Naming::None && !name_field_) {
+        name_field_ = std::make_shared<TextInputWidget>(new_name_);
+        name_field_->setPlaceholder(tr(naming_ == Naming::Folder ? "The folder's name" : "The file's name"));
+        name_field_->setPadding(8);
+        name_field_->setAutofocus(true);
+        name_field_->setOnChanged([this](const std::string& t) { new_name_ = t; });
+        name_field_->setOnSubmit([this](const std::string&) { named(); });
+    }
+    return Column{
+        Row{
+            Text(nameOf(folder_), TextRole::BodyStrong).grow(),
+            Button("+", [this] { askName(Naming::File, shown() ? folderOf(shown()->path) : ""); }).padding(6).label(tr("New File")),
+        }.padding(8).cross(CrossAxisAlignment::Center),
+        when(naming_ != Naming::None, Column{
+            name_field_,
+            Row{ Button(tr("Cancel"), [this] { setState([this] { naming_ = Naming::None; }); }).padding(6),
+                 Button(tr(naming_ == Naming::Rename ? "Rename" : "Create"), [this] { named(); }).padding(6) }.gap(6),
+        }.gap(6).padding(8)),
+        Scroll(list).grow().key("files"),
+    }.grow();
+}
+
+std::shared_ptr<Widget> Window::findList() {
+    if (!find_field_) {
+        find_field_ = std::make_shared<TextInputWidget>(wanted_);
+        find_field_->setPlaceholder(tr("Text to find in every file"));
+        find_field_->setPadding(8);
+        find_field_->setAutofocus(true);
+        find_field_->setOnChanged([this](const std::string& t) { wanted_ = t; });
+        find_field_->setOnSubmit([this](const std::string&) { find(); });
+    }
+    auto list = std::make_shared<ListViewWidget>();
+    std::vector<ListRow> rows;
+    for (const Hit& h : hits_) {
+        ListRow row;
+        const size_t text = h.text.find_first_not_of(" \t");
+        row.text = nameOf(h.path) + ":" + std::to_string(h.line) + "  " + (text == std::string::npos ? "" : h.text.substr(text));
+        rows.push_back(std::move(row));
+    }
+    list->setRows(std::move(rows));
+    list->setPlain(true);
+    list->setAccessibilityLabel(tr("Where the text is"));
+    list->setOnOpen([this](size_t i) { if (i < hits_.size()) { const Hit h = hits_[i]; open(h.path, h.line, h.column); } });
+    return Column{
+        Column{ find_field_ }.padding(8),
+        when(searched_, Text(hits_.empty() ? tr("Not found") : trf("{0} found", {std::to_string(hits_.size())}), TextRole::Caption).margin(8)),
+        Scroll(list).grow().key("hits"),
+    }.grow();
+}
+
+std::shared_ptr<Widget> Window::sidePanel() {
+    auto which = std::make_shared<SegmentedControlWidget>(std::vector<std::string>{tr("Files"), tr("Find")}, side_ == Side::Files ? 0 : 1,
+                                                          [this](int i) { setState([&] { side_ = i == 0 ? Side::Files : Side::Find; }); }, 110.0f);
+    auto side = Column{ Row{ of(which) }.padding(8), side_ == Side::Files ? fileList() : findList() };
+    side->setBackgroundColor(ThemeRole::Surface);
+    side->setFixedSize(250, 0);
+    return side;
+}
+
+std::shared_ptr<Widget> Window::quickList() {
+    if (!quick_field_) {
+        quick_field_ = std::make_shared<TextInputWidget>("");
+        quick_field_->setPlaceholder(tr("Part of a file's name"));
+        quick_field_->setPadding(8);
+        quick_field_->setAutofocus(true);
+        quick_field_->setOnChanged([this](const std::string& t) { setState([&] { quick_text_ = t; }); });
+        quick_field_->setOnSubmit([this](const std::string&) {
+            if (const auto best = bestFits(quick_text_, files_, 1); !best.empty()) open(best[0].path);
+        });
+    }
+    auto list = std::make_shared<ListViewWidget>();
+    std::vector<ListRow> rows;
+    const auto found = std::make_shared<std::vector<Found>>(bestFits(quick_text_, files_, 50));
+    for (const Found& f : *found) {
+        ListRow row;
+        row.text = nameOf(f.path), row.detail = folderOf(f.path);
+        rows.push_back(std::move(row));
+    }
+    list->setRows(std::move(rows));
+    list->setPlain(true);
+    list->setCurrent(0);
+    list->setOnOpen([this, found](size_t i) { if (i < found->size()) open((*found)[i].path); });
+    auto all = Column{ quick_field_, Scroll(list).size(0, 220).key("quick") }.gap(8).padding(10);
+    all->setBackgroundColor(ThemeRole::SurfaceRaised);
+    return all;
+}
+
+std::shared_ptr<Widget> Window::buildPanel() {
+    auto which = std::make_shared<SegmentedControlWidget>(std::vector<std::string>{tr("Output"), trf("Problems ({0})", {std::to_string(problems_.size())})}, panel_shows_,
+                                                          [this](int i) { setState([&] { panel_shows_ = i; }); }, 120.0f);
+    const auto command = [this](const char* name, std::string& text, const char* label) {
+        return Row{ Text(tr(label), TextRole::Caption),
+                    Field(text, [this, name, &text](const std::string& t) { text = t, AppSettings::save(name + ("." + folderId()), t); }).padding(6).grow().label(tr(label)).key(name) }
+            .gap(6).grow().cross(CrossAxisAlignment::Center);
+    };
+    std::shared_ptr<Widget> shows = output_scroll_;
+    if (panel_shows_ == 1) {
+        auto list = std::make_shared<ListViewWidget>();
+        std::vector<ListRow> rows;
+        for (const Problem& p : problems_) {
+            ListRow row;
+            row.text = (p.kind == Problem::Kind::Error ? "✕ " : p.kind == Problem::Kind::Warning ? "! " : "  ") + p.message;
+            row.detail = nameOf(p.file) + ":" + std::to_string(p.line);
+            rows.push_back(std::move(row));
+        }
+        list->setRows(std::move(rows));
+        list->setPlain(true);
+        list->setAccessibilityLabel(tr("The build's problems"));
+        list->setOnOpen([this](size_t i) { if (i < problems_.size()) openProblem(Problem(problems_[i])); });
+        shows = Scroll(list).grow().key("problems");
+    }
+    auto all = Column{
+        Row{ of(which), command("build", commands_.build, "Build"), command("run", commands_.run, "Run"),
+             Button("×", [this] { setState([this] { panel_ = false; }); }).padding(6).label(tr("Close")) }.gap(10).padding(6).cross(CrossAxisAlignment::Center),
+        shows,
+    };
+    all->setBackgroundColor(ThemeRole::Surface);
+    all->setFixedSize(0, 230);
+    return all;
+}
+
+std::shared_ptr<Widget> Window::statusBar() {
+    const DocPtr d = shown();
+    std::string where;
+    if (d) {
+        const std::string& t = editor_->text();
+        const size_t at = std::min(editor_->caret().cursor, t.size());
+        size_t column = 1;
+        for (size_t i = lineStart(t, at); i < at; ++i) column += (static_cast<unsigned char>(t[i]) & 0xC0) != 0x80;
+        where = trf("Ln {0}, Col {1}", {std::to_string(1 + std::count(t.begin(), t.begin() + static_cast<std::ptrdiff_t>(at), '\n')), std::to_string(column)});
+    }
+    auto row = Row{
+        Text(note_, TextRole::Caption).grow().with([this](TextWidget& t) { t.setColor(note_bad_ ? ThemeRole::Danger : ThemeRole::TextSecondary); }),
+        Text(where, TextRole::Caption), Text(d ? tr(syntax::nameOf(d->language)) : "", TextRole::Caption),
+    }.gap(16).padding(6);
+    row->setBackgroundColor(ThemeRole::Surface);
+    return row;
+}
+
+std::shared_ptr<Widget> Window::build() {
+    std::shared_ptr<Widget> middle;
+    if (folder_.empty()) {
+        middle = firstPage();
+    } else {
+        std::vector<std::string> names;
+        for (const auto& d : docs_) names.push_back((d->edited ? "* " : "") + nameOf(d->path));
+        middle = Row{
+            sidePanel(),
+            Column{
+                when(!docs_.empty(), of(std::make_shared<TabBarWidget>(names, static_cast<int>(active_), [this](int i) { show(static_cast<size_t>(i)), editor_->focus(); },
+                                                                       [this](int i) { close(static_cast<size_t>(i)); }))),
+                when(quick_, of(quickList())),
+                docs_.empty() ? std::shared_ptr<Widget>(Column{ Fill(), Text(tr("Choose a file, or press Ctrl+P and type its name."), TextRole::Body), Fill() }.grow().cross(CrossAxisAlignment::Center))
+                              : std::shared_ptr<Widget>(editor_scroll_),
+                when(panel_, of(buildPanel())),
+            }.grow(),
+        }.grow();
+    }
+    auto all = Column{ bar(), middle, statusBar() };
+    all->setBackgroundColor(ThemeRole::Background);
+    return all;
+}
+
+bool Window::key(const InputMessage& e) {
+    if (e.type_ != InputEventType::KeyPress || e.value_b_ == 0 || Dialog::isOpen()) return false;
+    const bool ctrl = e.modifiers_ & 2, shift = e.modifiers_ & 1, alt = e.modifiers_ & 4;
+    const DocPtr d = shown();
+    const auto edit = [&](const Changed& c) { put(c); return true; };
+    const auto caret = editor_->caret();
+    switch (e.value_a_) {
+        case 1:                                                                       // Esc
+            if (!quick_ && naming_ == Naming::None) return false;
+            setState([this] { quick_ = false, naming_ = Naming::None; });
+            if (d) editor_->focus();
+            return true;
+        case 25: if (!ctrl) return false; showQuick(); return true;                   // Ctrl+P
+        case 31: if (!ctrl) return false; shift ? saveAll() : save(d); return true;   // Ctrl+S, with Shift all
+        case 33: if (!ctrl || !shift) return false; showFind(); return true;          // Ctrl+Shift+F
+        case 48: if (!ctrl || !shift) return false; run(false); return true;          // Ctrl+Shift+B
+        case 63: run(true); return true;                                              // F5
+        case 17: if (!ctrl || !d) return false; close(active_); return true;          // Ctrl+W
+        case 15: case 109: case 104: {                                                // Ctrl+Tab, Ctrl+Page Down and Up
+            if (!ctrl || docs_.size() < 2) return false;
+            const bool back = e.value_a_ == 104 || (e.value_a_ == 15 && shift);
+            show((active_ + (back ? docs_.size() - 1 : 1)) % docs_.size());
+            return true;
+        }
+        case 53: if (!ctrl || !d) return false; return edit(toggleComment(editor_->text(), caret.anchor, caret.cursor, commentMark(d->path)));   // Ctrl+/
+        case 103: if (!alt || !d) return false; return edit(moveLines(editor_->text(), caret.anchor, caret.cursor, false));                    // Alt+Up
+        case 108: if (!alt || !d) return false; return edit(moveLines(editor_->text(), caret.anchor, caret.cursor, true));                     // Alt+Down
+        default: return false;
+    }
+}
+
+// The window's close button: each file with changes is asked about, one after another.
+void Window::closing() {
+    for (const auto& d : docs_) {
+        if (!d->edited || d->dropped) continue;
+        show(static_cast<size_t>(std::find(docs_.begin(), docs_.end(), d) - docs_.begin()));
+        askToSave(d, [this, d] { d->dropped = true; closing(); }, [this] { closing(); });
+        return;
+    }
+    XApplication::closeWindow();
+}
+
+}  // namespace code
+
+int main() {
+    fbx::shared::Logger::init("code");
+    auto window = std::make_shared<code::Window>();
+    XApplication::setOnCloseRequest([window] { window->closing(); });
+    return XApplication::Run(window, "/tmp/freebsdx.sock", false, false, [window](XBusClient&) {
+        XApplication::setTitle(tr("Code"));
+        XApplication::setOnShortcut([window](const InputMessage& e) { return window->key(e); });
+        window->start();
+    });
+}

@@ -1,7 +1,10 @@
 #include "../src/build_output.h"
+#include "../src/commands.h"
 #include "../src/edit_ops.h"
+#include "../src/files.h"
 #include "../src/project.h"
 #include "../src/quick_open.h"
+#include "../src/tree.h"
 
 #include <gtest/gtest.h>
 
@@ -194,4 +197,117 @@ TEST(Project, FoundInFiles) {
     std::string text;
     EXPECT_FALSE(readText(f.fd, "build/main.o", text));  // not text
     EXPECT_FALSE(readText(f.fd, "../outside", text));
+}
+
+// ── The files: saved, made, renamed, removed ──
+
+namespace {
+struct Disk {
+    std::string path;
+    int top = -1;
+    Disk() {
+        char t[] = "/tmp/code-test.XXXXXX";
+        path = ::mkdtemp(t);
+        top = ::open(path.c_str(), O_RDONLY | O_DIRECTORY);
+    }
+    ~Disk() {
+        for (const Item& i : itemsIn(top, "")) (void)removeAll(top, i.name);
+        ::close(top);
+        ::rmdir(path.c_str());
+    }
+    void put(const std::string& name, const std::string& text) const { ASSERT_TRUE(saveText(top, name, text)); }
+    [[nodiscard]] std::string get(const std::string& name) const { std::string t; return readText(top, name, t) ? t : "(none)"; }
+};
+}  // namespace
+
+TEST(Files, SavedWholeWithTheModeItHad) {
+    const Disk f;
+    f.put("run.sh", "one");
+    ASSERT_EQ(::fchmodat(f.top, "run.sh", 0755, 0), 0);
+    const Stamp before = stampOf(f.top, "run.sh");
+    EXPECT_EQ(before, stampOf(f.top, "run.sh"));
+    f.put("run.sh", "two, longer");
+    EXPECT_EQ(f.get("run.sh"), "two, longer");
+    EXPECT_NE(before, stampOf(f.top, "run.sh"));
+    struct stat st{};
+    ASSERT_EQ(::fstatat(f.top, "run.sh", &st, 0), 0);
+    EXPECT_EQ(st.st_mode & 0777, 0755u);
+    EXPECT_EQ(itemsIn(f.top, "").size(), 1u) << "something was left beside it";
+    EXPECT_FALSE(saveText(f.top, "no/such/folder.txt", "x"));
+}
+
+TEST(Files, NewOnesNeverOverOnesThereAre) {
+    const Disk f;
+    EXPECT_TRUE(makeNew(f.top, "src", true));
+    EXPECT_TRUE(makeNew(f.top, "src/a.cc", false));
+    EXPECT_FALSE(makeNew(f.top, "src/a.cc", false));
+    f.put("src/b.cc", "b");
+    EXPECT_FALSE(rename(f.top, "src/a.cc", "src/b.cc"));
+    EXPECT_EQ(f.get("src/b.cc"), "b");
+    EXPECT_TRUE(rename(f.top, "src/b.cc", "src/c.cc"));
+    EXPECT_EQ(f.get("src/c.cc"), "b");
+    EXPECT_NE(wrongName("a/b"), "");
+    EXPECT_NE(wrongName(".."), "");
+    EXPECT_NE(wrongName(""), "");
+    EXPECT_EQ(wrongName(".gitignore"), "");
+}
+
+TEST(Files, RemovingAFolderFollowsNoLink) {
+    const Disk f, other;
+    other.put("kept.txt", "kept");
+    EXPECT_TRUE(makeNew(f.top, "d", true));
+    EXPECT_TRUE(makeNew(f.top, "d/e", true));
+    f.put("d/e/x", "x");
+    ASSERT_EQ(::symlinkat(other.path.c_str(), f.top, "d/link"), 0);
+    EXPECT_TRUE(removeAll(f.top, "d"));
+    EXPECT_TRUE(itemsIn(f.top, "").empty());
+    EXPECT_EQ(other.get("kept.txt"), "kept");
+    EXPECT_FALSE(removeAll(f.top, ""));
+}
+
+TEST(Tree, OpenFoldersShowWhatIsInThem) {
+    const Disk f;
+    (void)makeNew(f.top, "src", true), (void)makeNew(f.top, "src/deep", true);
+    f.put("src/deep/x.cc", ""), f.put("a.txt", "");
+    Tree t;
+    t.read(f.top);
+    ASSERT_EQ(t.rows().size(), 2u);
+    t.openTo("src/deep/x.cc");
+    t.read(f.top);
+    ASSERT_EQ(t.rows().size(), 4u);
+    EXPECT_EQ(t.rows()[2].path, "src/deep/x.cc");
+    EXPECT_EQ(t.rows()[2].depth, 2);
+    ASSERT_TRUE(rename(f.top, "src", "source"));
+    t.renamed("src", "source");
+    t.read(f.top);
+    EXPECT_EQ(t.rows().size(), 4u) << "it closed when it was renamed";
+    t.toggle("source");
+    t.read(f.top);
+    EXPECT_EQ(t.rows().size(), 2u);
+}
+
+// ── What builds it ──
+
+TEST(Commands, ByTheFilesInTheFolder) {
+    const Disk f;
+    EXPECT_EQ(commandsFor(f.top), Commands{});
+    f.put("main.py", "");
+    EXPECT_EQ(commandsFor(f.top).run, "python3 main.py");
+    f.put("Makefile", "");
+    EXPECT_EQ(commandsFor(f.top).build, "make");
+    f.put("meson.build", "project('hello', 'cpp')\n# executable('old', 'x.cc')\nexecutable('hello', 'src/main.cc',\n  dependencies : x)\n");
+    const Commands c = commandsFor(f.top);
+    EXPECT_NE(c.build.find("ninja -C build"), std::string::npos);
+    EXPECT_EQ(c.run, "./build/hello");
+    EXPECT_EQ(programIn("executable('a b; rm', 'x.cc')"), "") << "only a plain name goes into a command";
+}
+
+TEST(Commands, TheEndIsSaidAndRead) {
+    EXPECT_EQ(wrapped("make"), "make\necho \"[ended $?]\"");
+    EXPECT_EQ(wrapped(""), "");
+    EXPECT_EQ(wrapped(std::string(200, 'x')), "");
+    EXPECT_EQ(endedWith("ninja: done\n[ended 0]\n"), 0);
+    EXPECT_EQ(endedWith("x\n[ended 127]\n"), 127);
+    EXPECT_EQ(endedWith("killed"), -1);
+    EXPECT_EQ(endedWith("[ended "), -1);
 }
