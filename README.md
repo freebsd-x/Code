@@ -1,16 +1,30 @@
 # Code
 
 A code editor for FreeBSD-X: a folder opened as a project, its files in tabs, found by
-name and by text, built and run from the window. Text Editor stays the simple one.
-MIT, our own code.
+name and by text, built, run and installed from the window. Text Editor stays the simple
+one. MIT, our own code.
 
-So far, the parts that need no window, each with its tests (`tests/core_test.cc`):
+- **A project**: Open Folder, or New App (an app of your own name from a starter), or an
+  example of the SDK, copied to a folder of yours.
+- **Files**: the tree at the side; new, renamed and deleted there; Go to File (Ctrl+P);
+  Find in every file.
+- **Build, Run, Install**: in the panel below, where all of it is seen; a mistake is opened
+  at its line by a click. The commands are guessed from the folder (meson, make, cargo, go,
+  npm, Python) and can be typed.
+
+What it may do is held to by the desktop, not only by Code: it reads and writes in the one
+folder that was picked in the desktop's own chooser, which can be taken back in Settings;
+commands start in that folder only, and end with the window. Before the first one in a
+folder, Code asks whether its authors are trusted.
 
 | File | What it does |
 |---|---|
-| `src/project.h` | What's in the project's folder, every file of it, text found in its files |
-| `src/quick_open.h` | A file opened by typing part of its name |
-| `src/build_output.h` | A build's output read for its mistakes: file, line, message |
-| `src/edit_ops.h` | The next line's indent, a bracket's partner, lines commented and moved |
+| `src/main.cc` | The window |
+| `src/runner.h` | A command run by the desktop, and what it prints |
+| `src/files.h`, `src/project.h`, `src/tree.h` | The folder's files: read, saved, listed, searched |
+| `src/commands.h`, `src/build_output.h` | What builds it, and a build's mistakes |
+| `src/examples.h` | Examples and new apps |
+| `src/quick_open.h`, `src/edit_ops.h` | A file by part of its name; editing for code |
 
-Not here yet: the window.
+It's built with the rest of FreeBSD-X (the `build` repository). Its tests: `tests/core_test.cc`,
+and the desktop test `code` in the `scripts` repository.
