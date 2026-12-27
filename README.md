@@ -10,7 +10,9 @@ one. MIT, our own code.
   Find in every file.
 - **Typing**: brackets and quotes in pairs, the partner of the one at the caret marked,
   indents by the file's own step. Alt+Up and Down move lines, with Shift copy them;
-  Ctrl+Shift+K deletes them; Ctrl+/ makes them comments.
+  Ctrl+Shift+K deletes them; Ctrl+/ makes them comments. Ctrl+D selects the word at the
+  caret, and with each press its next place too, Ctrl+Shift+L all of them: what's typed goes
+  in each. Esc, or moving the caret, ends that.
 - **Git**, when it's installed: what's new, changed or gone since the last commit is marked
   beside the lines; Changes, at the side, lists the files, and commits those that are ticked.
 - **Build, Run, Install**: in the panel below, where all of it is seen; a mistake is opened
@@ -30,7 +32,7 @@ folder, a build's or Git's, Code asks whether its authors are trusted.
 | `src/commands.h`, `src/build_output.h` | What builds it, and a build's mistakes |
 | `src/git.h` | What's asked of Git, its answers read, and lines compared |
 | `src/examples.h` | Examples and new apps |
-| `src/quick_open.h`, `src/edit_ops.h` | A file by part of its name; editing for code |
+| `src/quick_open.h`, `src/edit_ops.h`, `src/cursors.h` | A file by part of its name; editing for code; several cursors |
 
 It's built with the rest of FreeBSD-X (the `build` repository). Its tests: `tests/core_test.cc`,
 and the desktop tests `code` and `code-git` in the `scripts` repository.

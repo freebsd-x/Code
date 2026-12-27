@@ -1,5 +1,6 @@
 #include "../src/build_output.h"
 #include "../src/commands.h"
+#include "../src/cursors.h"
 #include "../src/edit_ops.h"
 #include "../src/examples.h"
 #include "../src/files.h"
@@ -447,6 +448,48 @@ TEST(Examples, ANewAppHasItsOwnName) {
     EXPECT_EQ(copyExample(sdk.top, hello, mine.top, "Diary"), "") << "never over one that's there, nor beside it as Diary-2";
     EXPECT_EQ(errno, EEXIST);
     EXPECT_EQ(copyExample(sdk.top, hello, mine.top, "../x"), "");
+}
+
+// ── Several cursors ──
+
+namespace {
+std::string after(std::string t, std::vector<Span>& at, std::u32string_view typed) {
+    for (const char32_t c : typed) {
+        const TypedAll a = typedAll(t, at, c);
+        t.replace(a.begin, a.end - a.begin, a.put);
+        at = a.spans;
+    }
+    return t;
+}
+}  // namespace
+
+TEST(Cursors, TheSameWordOneAfterAnother) {
+    const std::string t = "int count = recount; count += count1; f(count);";
+    EXPECT_EQ(wordAt(t, 6), (Span{4, 9}));
+    EXPECT_EQ(wordAt(t, 9), (Span{4, 9})) << "beside it is in it";
+    EXPECT_EQ(wordAt("a + b", 2), (Span{2, 2}));
+    std::vector<Span> at = {{21, 26}};
+    for (auto next = nextSame(t, at, true); next; next = nextSame(t, at, true)) at.push_back(*next);
+    EXPECT_EQ(at, (std::vector<Span>{{21, 26}, {40, 45}, {4, 9}})) << "on from the top; not in recount or count1";
+    std::vector<Span> any = {{4, 9}};
+    while (const auto next = nextSame(t, any, false)) any.push_back(*next);
+    EXPECT_EQ(any.size(), 5u);
+    EXPECT_FALSE(nextSame(t, {{3, 3}}, false));
+    EXPECT_FALSE(nextSame("aaa", {{0, 2}}, false)) << "none lies over another";
+
+    EXPECT_EQ(after(t, at, U"n"), "int n = recount; n += count1; f(n);");
+    EXPECT_EQ(after("int n = recount; n += count1; f(n);", at, U"o\b\b총"), "int 총 = recount; 총 += count1; f(총);");
+    EXPECT_EQ(at[0].caret, 22u) << "in the order they had, after what was typed";
+}
+
+TEST(Cursors, ReturnAndBackspaceAtEach) {
+    std::vector<Span> at = {{4, 4}, {9, 9}};
+    EXPECT_EQ(after("  a;\n  b;\n", at, U"\nx"), "  a;\n  x\n  b;\n  x\n");
+    at = {{0, 0}, {1, 1}, {2, 2}};
+    EXPECT_EQ(after("abc", at, U"\b"), "c") << "the first has nothing before it";
+    EXPECT_EQ(at, (std::vector<Span>{{0, 0}, {0, 0}, {0, 0}}));
+    at = {{3, 0}, {5, 8}};                            // (one selected backwards)
+    EXPECT_EQ(after("one, two", at, U"\b"), ", ");
 }
 
 // ── Git ──

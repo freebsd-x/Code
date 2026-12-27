@@ -11,6 +11,7 @@
 
 #include "build_output.h"
 #include "commands.h"
+#include "cursors.h"
 #include "edit_ops.h"
 #include "examples.h"
 #include "files.h"
@@ -86,10 +87,14 @@ public:
         editor_->setLineNumbers(true);
         editor_->setWrap(false);
         editor_->setAccessibilityLabel(tr("The file's text"));
-        editor_->setOnCaret([this](MultilineTextInputWidget::Caret) { setState([this] { markBrackets(); }); });
+        editor_->setOnCaret([this](MultilineTextInputWidget::Caret) {
+            if (!at_all_) others_.clear();            // (moved by itself: there's one again)
+            setState([this] { markPlaces(); });
+        });
         editor_->setOnTyping([this](char32_t c) { return typing(c); });
         editor_->setOnChanged([this](const std::string& text) {
             const DocPtr d = shown();
+            if (!at_all_) others_.clear();
             if (!d) return;
             setState([&] { d->edited = text != d->saved; });
             markLines();
@@ -175,6 +180,10 @@ private:
     std::string note_;
     bool note_bad_ = false;
     std::string trusted_;                             // folders whose build may run, by their hashes
+
+    std::vector<Span> others_;                        // cursors but the field's own
+    bool at_all_ = false;                             // the field is changed for all of them now
+    bool whole_words_ = true;
 
     // Git's: one command after another, beside a build.
     struct GitJob { std::string command; std::function<void(const std::string&)> done; bool status = false; };
@@ -350,7 +359,7 @@ private:
             }
             active_ = at, quick_ = false, listing_ = false;
             editor_->setTabText(next->step);
-            markBrackets();
+            others_.clear(), markPlaces();
             tree_.openTo(docs_[at]->path);
             if (top_) tree_.read(top_.get());
         });
@@ -618,15 +627,21 @@ private:
     }
 
     // ── Editing for code ──
-    // The bracket at the caret and its partner, in a light box each.
-    void markBrackets() {
+    // Where the other cursors are; with one, the bracket at it and its partner.
+    void markPlaces() {
         const auto caret = editor_->caret();
+        if (!others_.empty()) {
+            MultilineTextInputWidget::Marks marks;
+            for (const Span& s : others_) marks.emplace_back(s.from(), s.to());
+            return editor_->setMarks(std::move(marks));
+        }
         const DocPtr d = shown();
         const auto [a, b] = d && d->isCode() && caret.cursor == caret.anchor ? bracketsAt(editor_->text(), caret.cursor) : std::pair{npos, npos};
         editor_->setMarks(b == npos ? MultilineTextInputWidget::Marks{} : MultilineTextInputWidget::Marks{{a, a + 1}, {b, b + 1}});
     }
     bool typing(char32_t c) {
         const DocPtr d = shown();
+        if (d && !others_.empty()) return typingAtAll(c);
         if (c >= 0x80 || !d || !d->isCode()) return false;
         const auto caret = editor_->caret();
         const auto now = typed(editor_->text(), caret.anchor, caret.cursor, static_cast<char>(c), editor_->tabText());
@@ -634,6 +649,50 @@ private:
         if (now->begin != now->end || !now->put.empty()) editor_->replaceRange(now->begin, now->end, now->put);
         editor_->select(now->anchor, now->caret);
         return true;
+    }
+    // Every cursor there is, the field's own last.
+    [[nodiscard]] std::vector<Span> cursors() const {
+        auto all = others_;
+        all.push_back({editor_->caret().anchor, editor_->caret().cursor});
+        return all;
+    }
+    void setCursors(std::vector<Span> all) {
+        const Span own = all.back();
+        all.pop_back();
+        others_ = std::move(all);
+        at_all_ = true;
+        editor_->select(own.anchor, own.caret);
+        at_all_ = false;
+        setState([this] { markPlaces(); });
+    }
+    bool typingAtAll(char32_t c) {
+        TypedAll now = typedAll(editor_->text(), cursors(), c);
+        at_all_ = true;
+        if (now.begin != now.end || !now.put.empty()) editor_->replaceRange(now.begin, now.end, now.put);
+        at_all_ = false;
+        setCursors(std::move(now.spans));
+        return true;
+    }
+    // The word at the caret selected; again, the next place it's at too. Or all of them.
+    void alsoNext(bool all) {
+        auto at = cursors();
+        const std::string& t = editor_->text();
+        if (at.back().from() == at.back().to()) {
+            if (at.size() > 1) return;
+            at.back() = wordAt(t, at.back().caret);
+            whole_words_ = true;
+            if (at.back().from() == at.back().to() || !all) return setCursors(std::move(at));
+        } else if (at.size() == 1 && !(at.back() == wordAt(t, at.back().caret))) {
+            whole_words_ = false;                     // (a part of one, or more than one: wherever that is)
+        }
+        do {
+            const auto next = nextSame(t, at, whole_words_);
+            if (!next) break;
+            at.push_back(*next);
+        } while (all && at.size() < 5000);
+        const size_t n = at.size();
+        setCursors(std::move(at));
+        say(n > 1 ? trf("{0} places: what you type goes in each", {std::to_string(n)}) : tr("It's nowhere else in this file."));
     }
     void put(const Changed& now) {
         const std::string& was = editor_->text();
@@ -994,6 +1053,10 @@ bool Window::key(const InputMessage& e) {
     const auto caret = editor_->caret();
     switch (e.value_a_) {
         case 1:                                                                       // Esc
+            if (!others_.empty()) {
+                setState([this] { others_.clear(), markPlaces(); });
+                return true;
+            }
             if (!quick_ && !listing_ && naming_ == Naming::None) return false;
             setState([this] { quick_ = listing_ = false, naming_ = Naming::None; });
             toText();
@@ -1002,6 +1065,8 @@ bool Window::key(const InputMessage& e) {
         case 31: if (!ctrl) return false; shift ? saveAll() : save(d); return true;   // Ctrl+S, with Shift all
         case 33: if (!ctrl || !shift) return false; showFind(); return true;          // Ctrl+Shift+F
         case 48: if (!ctrl || !shift) return false; run(Task::Build); return true;          // Ctrl+Shift+B
+        case 32: if (!ctrl || shift || !d) return false; alsoNext(false); return true;     // Ctrl+D
+        case 38: if (!ctrl || !shift || !d) return false; alsoNext(true); return true;     // Ctrl+Shift+L
         case 63: run(Task::Run); return true;                                              // F5
         case 17: if (!ctrl || !d) return false; close(active_); return true;          // Ctrl+W
         case 15: case 109: case 104: {                                                // Ctrl+Tab, Ctrl+Page Down and Up
