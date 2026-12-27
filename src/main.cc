@@ -70,7 +70,7 @@ class Window : public Component {
 public:
     Window() {
         editor_ = std::make_shared<MultilineTextInputWidget>();
-        editor_->setFontSize(13);
+        editor_->setFontSize(textSize(TextRole::Body));
         editor_->setAutofocus(true);                  // (the first file opened puts it in the window)
         editor_->setTabText("    ");
         editor_->setAutoIndent(true);
@@ -89,7 +89,7 @@ public:
 
         output_ = std::make_shared<MultilineTextInputWidget>();
         output_->setReadOnly(true);
-        output_->setFontSize(12);
+        output_->setFontSize(textSize(TextRole::Body));
         output_->setAccessibilityLabel(tr("What the build printed"));
         output_scroll_ = std::make_shared<ScrollViewWidget>(output_);
         output_scroll_->setFlexGrow(1);
