@@ -18,6 +18,7 @@
 #include "quick_open.h"
 #include "runner.h"
 #include "tree.h"
+#include "shared/icons.h"
 
 #include <xkit/app_settings.h>
 #include <xkit/application.h>
@@ -558,7 +559,7 @@ std::shared_ptr<Widget> Window::fileList() {
     size_t current = ListViewWidget::kNone;
     for (const Entry& r : tree_.rows()) {
         ListRow row;
-        row.text = std::string(static_cast<size_t>(r.depth) * 4, ' ') + (r.folder ? (r.open ? "▾ " : "▸ ") : "   ") + nameOf(r.path);
+        row.text = std::string(static_cast<size_t>(r.depth) * 4, ' ') + (r.folder ? (r.open ? ICON_CHEVRON_DOWN "  " : ICON_CHEVRON_RIGHT "  ") : "   ") + nameOf(r.path);
         if (d && d->path == r.path) current = rows.size();
         rows.push_back(std::move(row));
     }
@@ -684,7 +685,7 @@ std::shared_ptr<Widget> Window::buildPanel() {
         std::vector<ListRow> rows;
         for (const Problem& p : problems_) {
             ListRow row;
-            row.text = (p.kind == Problem::Kind::Error ? "✕ " : p.kind == Problem::Kind::Warning ? "! " : "  ") + p.message;
+            row.text = (p.kind == Problem::Kind::Error ? ICON_CLOSE " " : p.kind == Problem::Kind::Warning ? "! " : "  ") + p.message;
             row.detail = nameOf(p.file) + ":" + std::to_string(p.line);
             rows.push_back(std::move(row));
         }
