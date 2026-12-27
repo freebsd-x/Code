@@ -156,6 +156,7 @@ private:
     int panel_shows_ = 0;                             // 0 the output, 1 the problems
     Commands commands_;
     bool installing_ = false;
+    std::string app_name_;                            // of the new app
     std::vector<Problem> problems_;
     std::string doing_;                               // "Building", "Running", or how it went
     bool failed_ = false;
@@ -165,7 +166,7 @@ private:
 
     std::shared_ptr<MultilineTextInputWidget> editor_, output_;
     std::shared_ptr<ScrollViewWidget> editor_scroll_, output_scroll_;
-    std::shared_ptr<TextInputWidget> quick_field_, name_field_, find_field_;
+    std::shared_ptr<TextInputWidget> quick_field_, name_field_, find_field_, app_field_;
     Runner runner_;
     std::thread looking_;
     std::atomic<bool> stop_looking_{false};
@@ -185,18 +186,26 @@ private:
         MediaFolder::choose(*bus, [this](MediaFolder::Got g) { gotFolder(std::move(g)); });
     }
     // A copy of it, in a new folder of the one the person picks; then that's the project.
-    void openExample(const Example& e) {
+    // With a name: a new app of that name, from the starter.
+    void newApp(const char* starter) {
+        if (!xpkg_new::whyNot(app_name_).empty()) return say(tr("An app's name begins with a letter and has only letters and digits, 32 at most."), true);
+        for (const Example& e : examples_)
+            if (e.folder == starter) return openExample(e, app_name_);
+    }
+    void openExample(const Example& e, const std::string& name = "") {
         XBusClient* bus = XApplication::getBus();
         if (!bus) return;
         for (const auto& d : docs_)
             if (d->edited) return say(tr("Save or close the changed files first."), true);
-        say(trf("Choose where the new folder for {0} goes.", {e.name}));
-        MediaFolder::choose(*bus, [this, e](MediaFolder::Got g) {
+        const std::string called = name.empty() ? e.name : name;
+        say(trf("Choose where the new folder for {0} goes.", {called}));
+        MediaFolder::choose(*bus, [this, e, name, called](MediaFolder::Got g) {
             if (!g.fd) return gotFolder(std::move(g));
-            const std::string copy = copyExample(sdk_.get(), e, g.fd.get());
-            const std::string why = copy.empty() ? words(errno) : "";
+            const std::string copy = copyExample(sdk_.get(), e, g.fd.get(), name);
+            const int error = errno;
             gotFolder(std::move(g), copy);
-            if (copy.empty()) return say(trf("Couldn't copy {0}: {1}", {e.name, why}), true);
+            if (copy.empty()) return say(error == EEXIST ? trf("There is a {0} already.", {called}) : trf("Couldn't copy {0}: {1}", {called, words(error)}), true);
+            setState([this] { app_name_.clear(), app_field_ = nullptr; });
             for (const char* first : {"src/main.cc", "README.md"})
                 if (stampOf(top_.get(), first).size >= 0) return open(first);
         });
@@ -544,12 +553,25 @@ std::shared_ptr<Widget> Window::bar() {
 }
 
 std::shared_ptr<Widget> Window::firstPage() {
+    if (!app_field_) {
+        app_field_ = std::make_shared<TextInputWidget>(app_name_);
+        app_field_->setPlaceholder(tr("The new app's name"));
+        app_field_->setPadding(8);
+        app_field_->setFlexGrow(1);
+        app_field_->setOnChanged([this](const std::string& t) { app_name_ = t; });
+        app_field_->setOnSubmit([this](const std::string&) { newApp("template"); });
+    }
     return Row{ Fill(), Column{
         Fill(),
         Text(tr("Code"), TextRole::LargeTitle),
         Text(tr("Open a folder to work in. Code reads and writes in that folder only."), TextRole::Body),
         Button(tr("Open Folder"), [this] { choose(); }).padding(12),
-        when(!examples_.empty(), Text(tr("Or start from an example, a small app to change"), TextRole::BodyStrong).margin(12)),
+        when(!examples_.empty(), Column{
+            Text(tr("Or make a new app"), TextRole::BodyStrong),
+            Row{ app_field_, Button(tr("New App"), [this] { newApp("template"); }).padding(8),
+                 Button(tr("New Drawing App"), [this] { newApp("template-canvas"); }).padding(8) }.gap(6).size(420, 0).cross(CrossAxisAlignment::Center),
+        }.gap(12).padding(12).cross(CrossAxisAlignment::Center)),
+        when(!examples_.empty(), Text(tr("Or start from an example, a small app to change"), TextRole::BodyStrong)),
         each(examples_, [this](const Example& e) {
             return Button(Column{ Text(e.name, TextRole::BodyStrong), Text(tr(e.what), TextRole::Caption) }.gap(2).cross(CrossAxisAlignment::Center), [this, e] { openExample(e); })
                 .padding(10).size(420, 0).label(e.name).key(e.folder);

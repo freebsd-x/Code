@@ -5,6 +5,8 @@
 #include "files.h"
 #include "project.h"
 
+#include "tools/xpkg_new.h"     // (what `xpkg new` makes and what Code does are the same)
+
 #include <sstream>
 #include <string>
 #include <vector>
@@ -33,13 +35,16 @@ struct Example {
 
 // All that's in one folder into another that's there and empty: files and folders, a script
 // still one that runs. Not what a build made, and no links. errno says why not.
-[[nodiscard]] inline bool copyAll(int from, const std::string& at, int to, const std::string& into, int depth = 0) {
+// `as`: a new app's, by its own name where the starter's was.
+struct NewName { std::string starter, name; };
+[[nodiscard]] inline bool copyAll(int from, const std::string& at, int to, const std::string& into, const NewName& as = {}, int depth = 0) {
     if (depth > 8) { errno = ELOOP; return false; }
     for (const Item& item : itemsIn(from, at)) {
-        const std::string source = joined(at, item.name), copy = joined(into, item.name);
+        const std::string source = joined(at, item.name),
+                          copy = joined(into, item.folder && !as.name.empty() && item.name == as.starter + ".xapp" ? as.name + ".xapp" : item.name);
         if (item.folder) {
             if (passedOver(item.name)) continue;
-            if (!makeNew(to, copy, true) || !copyAll(from, source, to, copy, depth + 1)) return false;
+            if (!makeNew(to, copy, true) || !copyAll(from, source, to, copy, as, depth + 1)) return false;
             continue;
         }
         struct stat st{};
@@ -47,6 +52,10 @@ struct Example {
         if (!S_ISREG(st.st_mode)) continue;
         std::string text;
         if (!readText(from, source, text)) { errno = EIO; return false; }
+        const size_t dot = item.name.rfind('.');
+        const std::string kind = dot == std::string::npos ? "" : item.name.substr(dot);
+        if (!as.name.empty() && (kind == ".cc" || kind == ".h" || kind == ".build" || kind == ".sh" || kind == ".md" || kind == ".json"))
+            text = xpkg_new::renamed(text, item.name, as.starter, as.name);
         // (Made with the mode it has: a file saved after it keeps it.)
         const int fd = ::openat(to, copy.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (fd < 0) return false;
@@ -59,17 +68,25 @@ struct Example {
 
 // A copy of an example in `top`: its folder there ("Counter", or "Counter-2" where there's
 // one), or "" with errno. What was copied of one that failed is removed.
-[[nodiscard]] inline std::string copyExample(int sdk, const Example& e, int top) {
-    std::string base;
-    for (const char c : e.name)
-        if (c != ' ') base += c;
+// With a `name`, a new app of that name: its folder is called so, and must not be there.
+[[nodiscard]] inline std::string copyExample(int sdk, const Example& e, int top, const std::string& name = "") {
+    NewName as{"", name};
+    if (!name.empty()) {
+        for (const Item& item : itemsIn(sdk, e.folder))
+            if (item.folder && item.name.ends_with(".xapp")) as.starter = item.name.substr(0, item.name.size() - 5);
+        if (as.starter.empty() || !xpkg_new::whyNot(name).empty()) { errno = EINVAL; return {}; }
+    }
+    std::string base = name;
+    if (name.empty())
+        for (const char c : e.name)
+            if (c != ' ') base += c;
     if (!wrongName(base).empty() || itemsIn(sdk, e.folder).empty()) { errno = ENOENT; return {}; }
     std::string folder = base;
     for (int n = 2; !makeNew(top, folder, true); ++n) {
-        if (errno != EEXIST || n > 99) return {};
+        if (errno != EEXIST || n > 99 || !name.empty()) return {};
         folder = base + "-" + std::to_string(n);
     }
-    if (copyAll(sdk, e.folder, top, folder)) return folder;
+    if (copyAll(sdk, e.folder, top, folder, as)) return folder;
     const int why = errno;
     (void)removeAll(top, folder);
     errno = why;

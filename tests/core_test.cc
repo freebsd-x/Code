@@ -346,3 +346,18 @@ TEST(Examples, CopiedWholeNeverOverAnother) {
     EXPECT_EQ(copyExample(sdk.top, {"examples/none", "None", ""}, mine.top), "") << "nothing to copy";
     EXPECT_TRUE(examplesIn(-1).empty());
 }
+
+TEST(Examples, ANewAppHasItsOwnName) {
+    const Disk sdk, mine;
+    for (const char* f : {"template", "template/src", "template/Hello.xapp"}) (void)makeNew(sdk.top, f, true);
+    sdk.put("template/src/main.cc", "// Hello: an app\nsetTitle(\"Hello\"); say(\"Hello\");\n");
+    sdk.put("template/meson.build", "executable('hello', 'src/main.cc')\n"), sdk.put("template/Hello.xapp/manifest.json", "{\"name\": \"Hello\", \"identifier\": \"org.example.hello\"}\n");
+    const Example hello{"template", "Hello", ""};
+    EXPECT_EQ(copyExample(sdk.top, hello, mine.top, "Diary"), "Diary");
+    EXPECT_EQ(mine.get("Diary/src/main.cc"), "// Diary: an app\nsetTitle(\"Diary\"); say(\"Hello\");\n");
+    EXPECT_EQ(mine.get("Diary/meson.build"), "executable('diary', 'src/main.cc')\n");
+    EXPECT_EQ(mine.get("Diary/Diary.xapp/manifest.json"), "{\"name\": \"Diary\", \"identifier\": \"org.example.diary\"}\n");
+    EXPECT_EQ(copyExample(sdk.top, hello, mine.top, "Diary"), "") << "never over one that's there, nor beside it as Diary-2";
+    EXPECT_EQ(errno, EEXIST);
+    EXPECT_EQ(copyExample(sdk.top, hello, mine.top, "../x"), "");
+}
