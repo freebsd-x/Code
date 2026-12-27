@@ -3,6 +3,7 @@
 #include "../src/edit_ops.h"
 #include "../src/examples.h"
 #include "../src/files.h"
+#include "../src/git.h"
 #include "../src/project.h"
 #include "../src/quick_open.h"
 #include "../src/tree.h"
@@ -11,6 +12,7 @@
 
 #include <cstdlib>
 #include <fstream>
+#include <random>
 
 using namespace code;
 
@@ -445,4 +447,127 @@ TEST(Examples, ANewAppHasItsOwnName) {
     EXPECT_EQ(copyExample(sdk.top, hello, mine.top, "Diary"), "") << "never over one that's there, nor beside it as Diary-2";
     EXPECT_EQ(errno, EEXIST);
     EXPECT_EQ(copyExample(sdk.top, hello, mine.top, "../x"), "");
+}
+
+// ── Git ──
+
+namespace {
+std::string marked(std::string_view was, std::string_view now, int most = 1000) {
+    std::string out;
+    for (const auto& c : git::changedLines(was, now, most))
+        out += "ACR"[static_cast<int>(c.kind)] + std::to_string(c.line) + "+" + std::to_string(c.lines) + " ";
+    return out;
+}
+// As the desktop runs a command there, with none of this person's own Git settings.
+std::string ran(const Disk& d, const std::string& command, const std::string& under = "") {
+    const std::string whole = wrapped(command, under);
+    EXPECT_FALSE(whole.empty()) << "too long for the desktop: " << command;
+    std::string out;
+    const std::string sh = "cd /dev/fd/" + std::to_string(d.top) + " 2>/dev/null || cd " + git::asWord(d.path) +
+                           "\nexport GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_CEILING_DIRECTORIES=/tmp GIT_AUTHOR_NAME=T GIT_AUTHOR_EMAIL=t@example.org GIT_COMMITTER_NAME=T GIT_COMMITTER_EMAIL=t@example.org\n" + whole;
+    FILE* p = ::popen(("(" + sh + ") 2>&1").c_str(), "r");
+    char b[4096];
+    for (size_t n; p && (n = std::fread(b, 1, sizeof b, p)) > 0;) out.append(b, n);
+    if (p) (void)::pclose(p);
+    return out;
+}
+}  // namespace
+
+TEST(Git, LinesAddedChangedAndRemoved) {
+    EXPECT_EQ(marked("a\nb\nc\n", "a\nb\nc\n"), "");
+    EXPECT_EQ(marked("a\nb\nc\n", "a\nx\nb\nc\n"), "A1+1 ");
+    EXPECT_EQ(marked("a\nb\nc\n", "a\nB\nc\n"), "C1+1 ");
+    EXPECT_EQ(marked("a\nb\nc\n", "a\nc\n"), "R1+0 ");
+    EXPECT_EQ(marked("a\nb\nc\nd\ne\n", "x\na\nb\nd\nE\n"), "A0+1 R3+0 C4+1 ");
+    EXPECT_EQ(marked("", "a\n"), "A0+1 ");
+    EXPECT_EQ(marked("a", "b"), "C0+1 ");
+    EXPECT_EQ(marked("a\nb\nc\nd", "w\nb\ny\nd", 1), "C0+3 ") << "too much to tell apart: one change";
+}
+
+TEST(Git, WhatIsntMarkedIsTheSameInBoth) {
+    std::mt19937 any(7);
+    for (int round = 0; round < 400; ++round) {
+        std::vector<std::string> a(any() % 30), b;
+        for (auto& l : a) l = std::string(1, static_cast<char>('a' + any() % 5));
+        for (const auto& l : a) {
+            if (any() % 5 == 0) b.push_back("new");
+            if (any() % 5 != 0) b.push_back(l);
+        }
+        const auto text = [](const std::vector<std::string>& v) { std::string t; for (const auto& l : v) t += l + "\n"; return t; };
+        // The lines of `b` outside the marks must come in `a` in that order, and be as many as a's that stayed.
+        std::vector<bool> is(b.size() + 2);
+        for (const auto& c : git::changedLines(text(a), text(b)))
+            for (uint32_t i = 0; i < c.lines; ++i) { ASSERT_LT(c.line + i, b.size() + 1); is[c.line + i] = true; }
+        size_t at = 0;
+        for (size_t i = 0; i < b.size(); ++i) {
+            if (is[i]) continue;
+            while (at < a.size() && a[at] != b[i]) ++at;
+            ASSERT_LT(at++, a.size()) << text(a) << "---\n" << text(b);
+        }
+    }
+}
+
+TEST(Git, StatusReadFromWhatItPrints) {
+    const auto s = git::statusIn("app/\r\n0123abcd\r\n## main...origin/main [ahead 1]\r\n M app/src/main.cc\r\nD  app/old.h\r\n?? \"app/\\355\\225\\234 \\\"x\\\".txt\"\r\nUU app/both\r\n?? app/.code-m\r\n[ended 0]\r\n");
+    ASSERT_TRUE(s);
+    EXPECT_EQ(s->branch, "main");
+    EXPECT_EQ(s->head, "0123abcd");
+    const std::vector<git::Change> want = {{"src/main.cc", 'M', true}, {"old.h", 'D', false}, {"\355\225\234 \"x\".txt", 'A', true}, {"both", 'U', true}};
+    EXPECT_EQ(s->changes, want);
+    EXPECT_FALSE(git::statusIn("fatal: not a git repository\n[ended 128]\n"));
+    EXPECT_FALSE(git::statusIn("")) << "stopped";
+    EXPECT_EQ(git::statusIn("\nHEAD\n## No commits yet on trunk\n[ended 0]\n")->branch, "trunk");
+    EXPECT_EQ(git::statusIn("\nabc\n## HEAD (no branch)\n[ended 0]\n")->branch, "");
+    EXPECT_FALSE(git::shownIn("[ended 128]\n")) << "the last commit hasn't it";
+    EXPECT_EQ(git::shownIn("[ended 0]\n"), "") << "it's there, and empty";
+    // They fit what the desktop takes, in a new app's folder too (32 letters, and a number after).
+    const std::string in(36, 'a');
+    EXPECT_FALSE(wrapped(git::statusCommand(), in).empty());
+    EXPECT_FALSE(wrapped(git::commitCommand(true), in).empty());
+    EXPECT_FALSE(wrapped(git::shownCommand("src/main.cc"), in).empty());
+    EXPECT_EQ(git::shownIn("YQo=\r\n[ended 0]\r\n"), "a\n");
+}
+
+TEST(Git, ACommitHasTheFilesChosenAndNoOthers) {
+    if (std::system("git --version >/dev/null 2>&1") != 0) GTEST_SKIP() << "no Git here";
+    const Disk d;
+    const std::string in = "it's";                        // the project is a folder of the repository
+    (void)makeNew(d.top, in, true);
+    const auto put = [&](const std::string& n, const std::string& t) { d.put(in + "/" + n, t); };
+    (void)ran(d, "git init -q -b main .");
+    const auto status = [&] { const auto s = git::statusIn(ran(d, git::statusCommand(), in)); EXPECT_TRUE(s); return s ? *s : git::Status{}; };
+    // As the window does it: the lists written, the command run, the lists gone.
+    const auto commit = [&](const std::vector<std::string>& paths, const std::string& message) {
+        std::string add, all;
+        for (const auto& c : status().changes)
+            if (std::find(paths.begin(), paths.end(), c.path) != paths.end()) { all += git::listed(c.path); if (c.to_add) add += git::listed(c.path); }
+        put(git::kMessage, message), put(git::kToAdd, add), put(git::kFiles, all);
+        const std::string said = ran(d, git::commitCommand(!add.empty()), in);
+        for (const char* f : {git::kMessage, git::kToAdd, git::kFiles}) (void)::unlinkat(d.top, (in + "/" + f).c_str(), 0);
+        EXPECT_EQ(endedWith(said), 0) << said;
+    };
+    put("one.txt", "1\r\n\t2\n"), put("*.txt", "star\n"), put("\355\225\234.txt", "k\n"), put("other", "o\n"), put("new\nline", "n\n"), put("\"q\"", "q\n");
+    EXPECT_EQ(status().head, "");
+    EXPECT_EQ(status().changes.size(), 6u);
+    commit({"*.txt"}, "The star\n\nIt's \"whole\" $HOME\n");      // (that name only, not all that fit it)
+    EXPECT_EQ(status().changes.size(), 5u);
+    EXPECT_NE(ran(d, "git log -1 --format=%B").find("It's \"whole\" $HOME"), std::string::npos);
+    commit({"one.txt", "\355\225\234.txt", "new\nline", "\"q\""}, "More\n");
+    ASSERT_EQ(status().changes.size(), 1u);
+    EXPECT_EQ(status().changes[0].path, "other");
+    EXPECT_EQ(status().branch, "main");
+    EXPECT_EQ(git::shownIn(ran(d, git::shownCommand("one.txt"), in)), "1\r\n\t2\n");
+    EXPECT_FALSE(git::shownIn(ran(d, git::shownCommand("other"), in))) << "the last commit hasn't it";
+    // One deleted here, one with Git, one changed; what's left out stays as it is.
+    (void)ran(d, "git rm -q " + git::asWord("*.txt"), in);
+    ASSERT_EQ(::unlinkat(d.top, (in + "/new\nline").c_str(), 0), 0);
+    put("one.txt", "changed\n");
+    d.put("above.txt", "not the project's");
+    std::string gone;
+    for (const auto& c : status().changes) if (c.kind == 'D') gone += c.path + ";";
+    EXPECT_NE(gone.find("new\nline;"), std::string::npos) << gone;
+    commit({"new\nline", "one.txt"}, "Two\n");
+    EXPECT_EQ(git::shownIn(ran(d, git::shownCommand("one.txt"), in)), "changed\n");
+    EXPECT_FALSE(git::shownIn(ran(d, git::shownCommand("new\nline"), in)));
+    for (const auto& c : status().changes) EXPECT_TRUE(c.path != "one.txt" && c.path != "above.txt") << c.path;
 }

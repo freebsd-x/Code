@@ -11,6 +11,8 @@ one. MIT, our own code.
 - **Typing**: brackets and quotes in pairs, the partner of the one at the caret marked,
   indents by the file's own step. Alt+Up and Down move lines, with Shift copy them;
   Ctrl+Shift+K deletes them; Ctrl+/ makes them comments.
+- **Git**, when it's installed: what's new, changed or gone since the last commit is marked
+  beside the lines; Changes, at the side, lists the files, and commits those that are ticked.
 - **Build, Run, Install**: in the panel below, where all of it is seen; a mistake is opened
   at its line by a click. The commands are guessed from the folder (meson, make, cargo, go,
   npm, Python) and can be typed.
@@ -18,7 +20,7 @@ one. MIT, our own code.
 What it may do is held to by the desktop, not only by Code: it reads and writes in the one
 folder that was picked in the desktop's own chooser, which can be taken back in Settings;
 commands start in that folder only, and end with the window. Before the first one in a
-folder, Code asks whether its authors are trusted.
+folder, a build's or Git's, Code asks whether its authors are trusted.
 
 | File | What it does |
 |---|---|
@@ -26,8 +28,9 @@ folder, Code asks whether its authors are trusted.
 | `src/runner.h` | A command run by the desktop, and what it prints |
 | `src/files.h`, `src/project.h`, `src/tree.h` | The folder's files: read, saved, listed, searched |
 | `src/commands.h`, `src/build_output.h` | What builds it, and a build's mistakes |
+| `src/git.h` | What's asked of Git, its answers read, and lines compared |
 | `src/examples.h` | Examples and new apps |
 | `src/quick_open.h`, `src/edit_ops.h` | A file by part of its name; editing for code |
 
 It's built with the rest of FreeBSD-X (the `build` repository). Its tests: `tests/core_test.cc`,
-and the desktop test `code` in the `scripts` repository.
+and the desktop tests `code` and `code-git` in the `scripts` repository.

@@ -14,6 +14,7 @@
 #include "edit_ops.h"
 #include "examples.h"
 #include "files.h"
+#include "git.h"
 #include "project.h"
 #include "quick_open.h"
 #include "runner.h"
@@ -35,8 +36,11 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <memory>
+#include <optional>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -59,6 +63,8 @@ struct Doc {
     syntax::Language language = syntax::Language::None;
     std::string step = "    ";                        // of indent, as the file has it
     [[nodiscard]] bool isCode() const { return language != syntax::Language::None && language != syntax::Language::Markdown; }
+    std::optional<std::string> before;                // as the last commit has it
+    std::string before_of;                            // which commit was asked
     MultilineTextInputWidget::Session kept;           // while another tab shows
 };
 using DocPtr = std::shared_ptr<Doc>;
@@ -86,6 +92,7 @@ public:
             const DocPtr d = shown();
             if (!d) return;
             setState([&] { d->edited = text != d->saved; });
+            markLines();
         });
         editor_scroll_ = std::make_shared<ScrollViewWidget>(editor_);
         editor_scroll_->setFlexGrow(1);
@@ -102,6 +109,8 @@ public:
         runner_.printed = [this](std::string_view text) { heard(text); };
         runner_.ended = [this] { finished(); };
         runner_.refused = [this] { say(tr("The desktop didn't start it. Open the folder again."), true); };
+        git_.printed = [this](std::string_view text) { git_said_ += text; };
+        git_.ended = git_.refused = [this] { gitEnded(); };
     }
     ~Window() override {
         stop_looking_ = true;
@@ -114,14 +123,14 @@ public:
         if (!bus) return;
         bus->OnBroadcast([this](const fbx::shared::XBusMessage& m) {
             if (MediaFolder::isRevoked(m)) return takenBack();
-            runner_.heard(m);
+            runner_.heard(m), git_.heard(m);
         });
         // The SDK's examples: their folder is opened now, before the sandbox; read, and no more.
         const char* sdk = std::getenv("FBX_SDK_DIR");
         sdk_ = UniqueFd(::open(sdk && *sdk ? sdk : "/usr/local/share/freebsdx/sdk", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
         setState([this] { examples_ = examplesIn(sdk_.get()); });
         AppSettings::load("under", [this](const std::string& v) { kept_under_ = v; });
-        AppSettings::load("trusted", [this](const std::string& v) { trusted_ = v; });
+        AppSettings::load("trusted", [this](const std::string& v) { setState([&] { trusted_ = v; }), lookAtGit(); });
         MediaFolder::open(*bus, [this](MediaFolder::Got g) {
             // (An example's copy is a folder in the one that was given: the same one again.)
             const size_t gap = kept_under_.find(' ');
@@ -147,7 +156,7 @@ private:
     size_t active_ = 0;
     DocPtr in_field_;                                 // whose text the field has
     std::vector<std::string> files_;                  // every file's path, for "open by name"
-    enum class Side { Files, Find } side_ = Side::Files;
+    enum class Side { Files, Find, Changes } side_ = Side::Files;
     std::string wanted_;                              // the text to find in every file
     std::vector<Hit> hits_;
     bool searched_ = false;
@@ -167,9 +176,20 @@ private:
     bool note_bad_ = false;
     std::string trusted_;                             // folders whose build may run, by their hashes
 
+    // Git's: one command after another, beside a build.
+    struct GitJob { std::string command; std::function<void(const std::string&)> done; bool status = false; };
+    Runner git_;
+    std::deque<GitJob> git_jobs_;
+    std::optional<GitJob> git_job_;                   // the one that's running
+    std::string git_said_;
+    std::optional<git::Status> changes_;              // nothing: not a repository, or not asked yet
+    bool git_asked_ = false, committing_ = false;
+    std::set<std::string> left_out_;                  // of the next commit
+    std::string message_;
+
     std::shared_ptr<MultilineTextInputWidget> editor_, output_;
     std::shared_ptr<ScrollViewWidget> editor_scroll_, output_scroll_;
-    std::shared_ptr<TextInputWidget> quick_field_, name_field_, find_field_, app_field_;
+    std::shared_ptr<TextInputWidget> quick_field_, name_field_, find_field_, app_field_, message_field_;
     Runner runner_;
     std::thread looking_;
     std::atomic<bool> stop_looking_{false};
@@ -238,16 +258,22 @@ private:
             filesIn(top, "", all, 20000, &stop_looking_);
             XApplication::post([this, all = std::move(all)]() mutable { setState([&] { files_ = std::move(all); }); });
         });
+        for (const char* f : {git::kMessage, git::kToAdd, git::kFiles}) (void)::unlinkat(top_.get(), f, 0);   // (a commit cut short)
+        lookAtGit();
         LOG_INFO("Code: opened a folder");
     }
     void forget() {
         endLooking();
+        git_jobs_.clear(), git_job_.reset();
+        if (XBusClient* bus = XApplication::getBus()) git_.stop(*bus);
         setState([this] {
             docs_.clear(), active_ = 0, in_field_ = nullptr, tree_.clear(), files_.clear(), hits_.clear(), searched_ = false;
             quick_ = false, naming_ = Naming::None, panel_ = false, problems_.clear(), doing_.clear(), failed_ = false;
             top_ = UniqueFd(), folder_.clear(), listing_ = false;
+            changes_.reset(), git_asked_ = committing_ = false, left_out_.clear(), message_.clear(), message_field_ = nullptr;
         });
         (void)editor_->swapSession({});
+        editor_->setLineMarks({});
         output_->setText("");
         XApplication::setTitle(tr("Code"));
     }
@@ -257,6 +283,7 @@ private:
         setState([this] {
             top_ = UniqueFd();
             tree_.clear(), files_.clear(), quick_ = false, naming_ = Naming::None;
+            git_jobs_.clear(), changes_.reset(), git_asked_ = false;
         });
         say(tr("The folder was taken back in Settings."), true);
     }
@@ -328,6 +355,7 @@ private:
             if (top_) tree_.read(top_.get());
         });
         colour();
+        askBefore(shown()), markLines();
     }
     void colour() {
         const DocPtr d = shown();
@@ -369,6 +397,7 @@ private:
             setState([&] { d->saved = text, d->edited = false, d->stamp = stampOf(top_.get(), d->path); });
             if (d->path == "meson.build") setState([this] { if (const Commands c = commandsFor(top_.get()); commands_.run.empty()) commands_.run = c.run; });
             say(trf("Saved {0}", {nameOf(d->path)}));
+            lookAtGit();
             if (then) then();
         };
         if (stampOf(top_.get(), d->path) == d->stamp) return write();
@@ -401,12 +430,12 @@ private:
             if (what == Naming::Rename) {
                 tree_.renamed(naming_in_, path);
                 for (const auto& d : docs_)
-                    if (d->path == naming_in_ || d->path.starts_with(naming_in_ + "/")) d->path = path + d->path.substr(naming_in_.size());
+                    if (d->path == naming_in_ || d->path.starts_with(naming_in_ + "/")) d->path = path + d->path.substr(naming_in_.size()), d->before_of.clear(), d->before.reset();
             }
             naming_ = Naming::None, note_.clear();
             tree_.read(top_.get());
         });
-        listFiles();
+        listFiles(), lookAtGit(), markLines();
         if (what == Naming::File) open(path);
     }
     void remove(const Entry& row) {
@@ -417,7 +446,7 @@ private:
                          for (size_t i = docs_.size(); i-- > 0;)
                              if (docs_[i]->path == row.path || docs_[i]->path.starts_with(row.path + "/")) docs_[i]->edited = false, close(i);
                          setState([this] { tree_.read(top_.get()); });
-                         listFiles();
+                         listFiles(), lookAtGit();
                      }}});
     }
     void listFiles() {
@@ -459,13 +488,18 @@ private:
             say("");
             runner_.start(*bus, whole);
         };
-        // A build runs what the project's authors wrote: asked once for each folder.
-        if (trusted_.find(folderId()) != std::string::npos) return go();
-        Dialog::show(trf("Do you trust the authors of {0}?", {nameOf(folder_)}),
-                     tr("Building and running it starts programs from this folder, which can do whatever you can. Reading and editing its files doesn't need this."),
-                     {{tr("Cancel"), nullptr, true}, {tr("Trust and Go On"), [this, go] {
-                         trusted_ = (folderId() + " " + trusted_).substr(0, 207);         // (the newest 23)
+        ifTrusted("Building and running it starts programs from this folder, which can do whatever you can. Reading and editing its files doesn't need this.", go);
+    }
+    // A build runs what the project's authors wrote, and Git what the folder's settings name:
+    // asked once for each folder.
+    [[nodiscard]] bool isTrusted() const { return trusted_.find(folderId()) != std::string::npos; }
+    void ifTrusted(const char* why, std::function<void()> go) {
+        if (isTrusted()) return go();
+        Dialog::show(trf("Do you trust the authors of {0}?", {nameOf(folder_)}), tr(why),
+                     {{tr("Cancel"), nullptr, true}, {tr("Trust and Go On"), [this, go = std::move(go)] {
+                         setState([this] { trusted_ = (folderId() + " " + trusted_).substr(0, 207); });         // (the newest 23)
                          AppSettings::save("trusted", trusted_);
+                         lookAtGit();
                          go();
                      }}});
     }
@@ -486,6 +520,7 @@ private:
             if (!problems_.empty() && how > 0) panel_shows_ = 1;
             if (top_) tree_.read(top_.get());
         });
+        lookAtGit();
         if (std::exchange(installing_, false) && how == 0) say(tr("Installed. It's in the launcher when the desktop next starts."));
     }
     void openProblem(const Problem& p) {
@@ -493,6 +528,93 @@ private:
         for (const char* from : {"build", ""})
             if (const std::string path = placed(from, p.file); !path.empty() && stampOf(top_.get(), path).size >= 0) return open(path, p.line, p.column);
         say(trf("{0} isn't in this folder.", {p.file}), true);
+    }
+
+    // ── Git ──
+    void askGit(GitJob job) {
+        job.command = wrapped(job.command, under_);
+        if (job.command.empty()) return;              // (a very long path: that file has no marks)
+        git_jobs_.push_back(std::move(job));
+        nextGit();
+    }
+    void nextGit() {
+        XBusClient* bus = XApplication::getBus();
+        if (!bus || git_job_ || git_.running() || git_jobs_.empty()) return;
+        git_job_ = std::move(git_jobs_.front());
+        git_jobs_.pop_front();
+        git_said_.clear();
+        git_.start(*bus, git_job_->command);
+    }
+    void gitEnded() {
+        const auto job = std::exchange(git_job_, std::nullopt);   // (none: its folder was closed)
+        const std::string said = std::exchange(git_said_, {});
+        if (job) job->done(said);
+        nextGit();
+    }
+    void lookAtGit() {
+        if (!top_ || !isTrusted()) return;
+        for (const GitJob& j : git_jobs_) if (j.status) return;
+        askGit({git::statusCommand(), [this](const std::string& said) {
+            setState([&] {
+                changes_ = git::statusIn(said), git_asked_ = true;
+                if (!changes_) return;
+                std::erase_if(left_out_, [this](const std::string& p) { return std::none_of(changes_->changes.begin(), changes_->changes.end(), [&](const git::Change& c) { return c.path == p; }); });
+            });
+            askBefore(shown()), markLines();
+        }, true});
+    }
+    // The file as the last commit has it: asked again when there's another commit.
+    void askBefore(const DocPtr& d) {
+        if (!d || !changes_ || !top_ || d->before_of == changes_->head) return;
+        d->before_of = changes_->head, d->before.reset();
+        askGit({git::shownCommand(d->path), [this, d](const std::string& said) { d->before = git::shownIn(said), markLines(); }});
+    }
+    void markLines() {
+        const DocPtr d = shown();
+        std::vector<MultilineTextInputWidget::MarkedLines> marks;
+        if (d && d == in_field_ && d->before) {
+            using Mark = MultilineTextInputWidget::LineMark;
+            const std::string& text = editor_->text();
+            const auto last = static_cast<uint32_t>(std::count(text.begin(), text.end(), '\n'));
+            for (const git::LineChange& c : git::changedLines(*d->before, text)) {
+                using K = git::LineChange::Kind;
+                marks.push_back({std::min(c.line, last), c.lines, c.kind == K::Added ? Mark::Added : c.kind == K::Changed ? Mark::Changed : Mark::Removed});
+            }
+        }
+        if (marks != editor_->lineMarks()) setState([&] { editor_->setLineMarks(std::move(marks)); });
+    }
+    void commit() {
+        if (!top_ || !changes_ || committing_) return;
+        if (message_.find_first_not_of(" \t") == std::string::npos) return say(tr("Write what changed first, in a line."), true);
+        for (const auto& d : docs_)
+            if (d->edited) return say(tr("Save or close the changed files first."), true);
+        std::string add, all;
+        size_t n = 0;
+        for (const git::Change& c : changes_->changes) {
+            if (left_out_.contains(c.path)) continue;
+            if (c.kind == 'U') return say(trf("{0} was changed on two sides. Choose what it should say, then add it with Git.", {nameOf(c.path)}), true);
+            all += git::listed(c.path), ++n;
+            if (c.to_add) add += git::listed(c.path);
+        }
+        if (n == 0) return say(tr("No file is chosen."), true);
+        const auto clear = [this] { if (top_) for (const char* f : {git::kMessage, git::kToAdd, git::kFiles}) (void)::unlinkat(top_.get(), f, 0); };
+        if (!saveText(top_.get(), git::kMessage, message_ + "\n") || !saveText(top_.get(), git::kToAdd, add) || !saveText(top_.get(), git::kFiles, all)) {
+            const std::string why = words(errno);
+            clear();
+            return say(trf("Couldn't commit: {0}", {why}), true);
+        }
+        setState([this] { committing_ = true; });
+        askGit({git::commitCommand(!add.empty()), [this, n, clear](const std::string& said) {
+            clear();
+            const bool ok = endedWith(said) == 0;
+            setState([&] {
+                committing_ = false;
+                if (ok) { message_.clear(), message_field_ = nullptr; return; }
+                if (!runner_.running()) output_->setText(plain(said)), panel_ = true, panel_shows_ = 0;
+            });
+            say(ok ? trf("Committed {0} files", {std::to_string(n)}) : tr("Git didn't commit it. What it said is below."), !ok);
+            lookAtGit();
+        }});
     }
 
     // ── Editing for code ──
@@ -532,6 +654,7 @@ private:
     std::shared_ptr<Widget> sidePanel();
     std::shared_ptr<Widget> fileList();
     std::shared_ptr<Widget> findList();
+    std::shared_ptr<Widget> changeList();
     std::shared_ptr<Widget> quickList();
     std::shared_ptr<Widget> buildPanel();
     std::shared_ptr<Widget> statusBar();
@@ -569,7 +692,11 @@ std::shared_ptr<Widget> Window::bar() {
         Button(tr("Build"), [this] { run(Task::Build); }).padding(8).enabled(top_ && !busy),
         Button(tr("Run"), [this] { run(Task::Run); }).padding(8).enabled(top_ && !busy),
         when(!commands_.install.empty(), Button(tr("Install"), [this] { run(Task::Install); }).padding(8).enabled(!busy)),
-        Button(tr("Stop"), [this] { if (XBusClient* bus = XApplication::getBus()) runner_.stop(*bus); }).padding(8).enabled(busy),
+        Button(tr("Stop"), [this] {
+            XBusClient* bus = XApplication::getBus();
+            if (bus && runner_.running()) runner_.stop(*bus);
+            else if (bus && committing_) git_.stop(*bus);
+        }).padding(8).enabled(busy || committing_),
     }.gap(6).padding(8).cross(CrossAxisAlignment::Center);
     row->setBackgroundColor(ThemeRole::Surface);
     return row;
@@ -684,10 +811,71 @@ std::shared_ptr<Widget> Window::findList() {
     }.grow();
 }
 
+std::shared_ptr<Widget> Window::changeList() {
+    const auto note = [](std::string text) { return Text(std::move(text), TextRole::Caption).margin(8); };
+    if (!isTrusted())
+        return Column{ note(tr("With Git, the lines you change are marked and can be committed here.")),
+                       Row{ Button(tr("Use Git Here"), [this] {
+                           ifTrusted("A folder's own Git settings can start programs, which can do whatever you can. Reading and editing its files doesn't need this.", [] {});
+                       }).padding(8) }.padding(8) }.grow();
+    if (!git_asked_) return Column{ note(tr("Asking Git…")) }.grow();
+    if (!changes_) return Column{ note(tr("This folder isn't kept with Git, or Git isn't installed.")) }.grow();
+    if (!message_field_) {
+        message_field_ = std::make_shared<TextInputWidget>(message_);
+        message_field_->setPlaceholder(tr("What changed, in a line"));
+        message_field_->setPadding(8);
+        message_field_->setFlexGrow(1);
+        message_field_->setOnChanged([this](const std::string& t) { message_ = t; });
+        message_field_->setOnSubmit([this](const std::string&) { commit(); });
+    }
+    auto list = std::make_shared<ListViewWidget>();
+    std::vector<ListRow> rows;
+    const DocPtr d = shown();
+    size_t current = ListViewWidget::kNone, in = 0;
+    for (const git::Change& c : changes_->changes) {
+        ListRow row;
+        const bool out = left_out_.contains(c.path);
+        in += !out;
+        row.text = nameOf(c.path);
+        row.detail = tr(c.kind == 'A' ? "New file" : c.kind == 'D' ? "Gone" : c.kind == 'U' ? "Two sides" : "Changed");
+        row.button = out ? "+" : ICON_CHECK;
+        row.dim = out;
+        if (d && d->path == c.path) current = rows.size();
+        rows.push_back(std::move(row));
+    }
+    const size_t many = rows.size();
+    list->setRows(std::move(rows));
+    list->setPlain(true);
+    list->setCurrent(current);
+    list->setAccessibilityLabel(tr("The files changed since the last commit"));
+    list->setOnOpen([this](size_t i) {
+        if (!changes_ || i >= changes_->changes.size()) return;
+        const git::Change c = changes_->changes[i];
+        if (c.kind == 'D') return say(trf("{0} was deleted.", {nameOf(c.path)}));
+        open(c.path);
+    });
+    list->setOnButton([this](size_t i) {
+        if (!changes_ || i >= changes_->changes.size()) return;
+        const std::string path = changes_->changes[i].path;
+        setState([&] { if (left_out_.erase(path) == 0) left_out_.insert(path); });
+    });
+    return Column{
+        Row{ Text(changes_->branch.empty() ? tr("No branch") : changes_->branch, TextRole::BodyStrong).grow(),
+             Button(ICON_REFRESH, [this] { lookAtGit(); }).padding(6).label(tr("Look again")) }.padding(8).cross(CrossAxisAlignment::Center),
+        when(many > 0, Row{ message_field_ }.padding(8)),
+        when(many > 0, Row{ Button(tr("Commit"), [this] { commit(); }).padding(8).enabled(!committing_ && in > 0),
+                            Text(trf("{0} of {1} files", {std::to_string(in), std::to_string(many)}), TextRole::Caption) }.gap(8).padding(8).cross(CrossAxisAlignment::Center)),
+        when(many == 0, note(tr("Nothing changed since the last commit."))),
+        Scroll(list).grow().key("changes"),
+    }.grow();
+}
+
 std::shared_ptr<Widget> Window::sidePanel() {
-    auto which = std::make_shared<SegmentedControlWidget>(std::vector<std::string>{tr("Files"), tr("Find")}, side_ == Side::Files ? 0 : 1,
-                                                          [this](int i) { setState([&] { side_ = i == 0 ? Side::Files : Side::Find; }); }, 110.0f);
-    auto side = Column{ Row{ of(which) }.padding(8), side_ == Side::Files ? fileList() : findList() };
+    auto which = std::make_shared<SegmentedControlWidget>(std::vector<std::string>{tr("Files"), tr("Find"), tr("Changes")}, static_cast<int>(side_), [this](int i) {
+        setState([&] { side_ = static_cast<Side>(i); });
+        if (side_ == Side::Changes) lookAtGit();
+    }, 76.0f);
+    auto side = Column{ Row{ of(which) }.padding(8), side_ == Side::Files ? fileList() : side_ == Side::Find ? findList() : changeList() };
     side->setBackgroundColor(ThemeRole::Surface);
     side->setFixedSize(250, 0);
     return side;

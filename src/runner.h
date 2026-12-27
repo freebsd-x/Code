@@ -6,11 +6,14 @@
 #include <shared/protocol.h>
 #include <xkit/xbus_client.h>
 
+#include <algorithm>
 #include <cstring>
 #include <functional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace code {
 
@@ -35,13 +38,19 @@ public:
                      sh::TerminalSessionReady r{};
                      std::memcpy(&r, m.payload_, sizeof(r));
                      starting_ = false;
-                     if (r.success_ == 0) { if (refused) refused(); return; }
+                     if (r.success_ == 0) {
+                         early_.clear(), early_ends_.clear();
+                         if (refused) refused();
+                         return;
+                     }
                      session_ = r.id_;
                      // What it printed, and that it ended, may have come before this answer did.
                      const auto early = std::move(early_);
                      early_.clear();
                      for (const auto& [id, text] : early) if (id == session_ && printed) printed(text);
-                     if (early_end_ == session_) return over();
+                     const bool gone = std::find(early_ends_.begin(), early_ends_.end(), session_) != early_ends_.end();
+                     early_ends_.clear();
+                     if (gone) return over();
                      if (stop_) stop(bus);
                  });
     }
@@ -69,7 +78,7 @@ public:
             sh::TerminalSessionIdRequest r{};
             std::memcpy(&r, m.payload_, sizeof(r));
             if (r.session_id_ == 0) return;
-            if (starting_) early_end_ = r.session_id_;
+            if (starting_) early_ends_.push_back(r.session_id_);   // (another one's, maybe)
             else if (r.session_id_ == session_) over();
         }
     }
@@ -78,10 +87,11 @@ private:
     template <class T>
     static std::span<const uint8_t> bytes(const T& t) { return {reinterpret_cast<const uint8_t*>(&t), sizeof(t)}; }
     void over() {
-        session_ = early_end_ = 0;
+        session_ = 0;
         if (ended) ended();
     }
-    uint32_t session_ = 0, early_end_ = 0;
+    uint32_t session_ = 0;
+    std::vector<uint32_t> early_ends_;
     bool starting_ = false, stop_ = false;
     std::vector<std::pair<uint32_t, std::string>> early_;
 };
