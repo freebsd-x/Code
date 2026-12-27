@@ -8,6 +8,9 @@ one. MIT, our own code.
   example of the SDK, copied to a folder of yours.
 - **Files**: the tree at the side; new, renamed and deleted there; Go to File (Ctrl+P);
   Find in every file.
+- **Typing**: brackets and quotes in pairs, the partner of the one at the caret marked,
+  indents by the file's own step. Alt+Up and Down move lines, with Shift copy them;
+  Ctrl+Shift+K deletes them; Ctrl+/ makes them comments.
 - **Build, Run, Install**: in the panel below, where all of it is seen; a mistake is opened
   at its line by a click. The commands are guessed from the folder (meson, make, cargo, go,
   npm, Python) and can be typed.
