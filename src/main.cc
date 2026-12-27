@@ -57,6 +57,8 @@ struct Doc {
     Stamp stamp;                                      // the file as it was then
     bool edited = false, dropped = false;             // (dropped: "Don't Save" while closing)
     syntax::Language language = syntax::Language::None;
+    std::string step = "    ";                        // of indent, as the file has it
+    [[nodiscard]] bool isCode() const { return language != syntax::Language::None && language != syntax::Language::Markdown; }
     MultilineTextInputWidget::Session kept;           // while another tab shows
 };
 using DocPtr = std::shared_ptr<Doc>;
@@ -78,7 +80,8 @@ public:
         editor_->setLineNumbers(true);
         editor_->setWrap(false);
         editor_->setAccessibilityLabel(tr("The file's text"));
-        editor_->setOnCaret([this](MultilineTextInputWidget::Caret) { setState([] {}); });
+        editor_->setOnCaret([this](MultilineTextInputWidget::Caret) { setState([this] { markBrackets(); }); });
+        editor_->setOnTyping([this](char32_t c) { return typing(c); });
         editor_->setOnChanged([this](const std::string& text) {
             const DocPtr d = shown();
             if (!d) return;
@@ -293,6 +296,7 @@ private:
             if (!readText(top_.get(), path, d->saved)) return say(trf("{0} can't be shown as text.", {nameOf(path)}), true);
             d->kept.edit.text = d->saved;
             d->language = syntax::languageOf(path, d->saved);
+            d->step = indentStep(d->saved, path);
             docs_.push_back(std::move(d));
         }
         show(at);
@@ -318,6 +322,8 @@ private:
                 in_field_ = next;
             }
             active_ = at, quick_ = false, listing_ = false;
+            editor_->setTabText(next->step);
+            markBrackets();
             tree_.openTo(docs_[at]->path);
             if (top_) tree_.read(top_.get());
         });
@@ -490,6 +496,23 @@ private:
     }
 
     // ── Editing for code ──
+    // The bracket at the caret and its partner, in a light box each.
+    void markBrackets() {
+        const auto caret = editor_->caret();
+        const DocPtr d = shown();
+        const auto [a, b] = d && d->isCode() && caret.cursor == caret.anchor ? bracketsAt(editor_->text(), caret.cursor) : std::pair{npos, npos};
+        editor_->setMarks(b == npos ? MultilineTextInputWidget::Marks{} : MultilineTextInputWidget::Marks{{a, a + 1}, {b, b + 1}});
+    }
+    bool typing(char32_t c) {
+        const DocPtr d = shown();
+        if (c >= 0x80 || !d || !d->isCode()) return false;
+        const auto caret = editor_->caret();
+        const auto now = typed(editor_->text(), caret.anchor, caret.cursor, static_cast<char>(c), editor_->tabText());
+        if (!now) return false;
+        if (now->begin != now->end || !now->put.empty()) editor_->replaceRange(now->begin, now->end, now->put);
+        editor_->select(now->anchor, now->caret);
+        return true;
+    }
     void put(const Changed& now) {
         const std::string& was = editor_->text();
         // Only the part that's different is replaced: undo takes back that much.
@@ -800,8 +823,12 @@ bool Window::key(const InputMessage& e) {
             return true;
         }
         case 53: if (!ctrl || !d) return false; return edit(toggleComment(editor_->text(), caret.anchor, caret.cursor, commentMark(d->path)));   // Ctrl+/
-        case 103: if (!alt || !d) return false; return edit(moveLines(editor_->text(), caret.anchor, caret.cursor, false));                    // Alt+Up
-        case 108: if (!alt || !d) return false; return edit(moveLines(editor_->text(), caret.anchor, caret.cursor, true));                     // Alt+Down
+        case 103: case 108: {                                                         // Alt+Up and Down, with Shift a copy
+            if (!alt || !d) return false;
+            const bool down = e.value_a_ == 108;
+            return edit((shift ? copyLines : moveLines)(editor_->text(), caret.anchor, caret.cursor, down));
+        }
+        case 37: if (!ctrl || !shift || !d) return false; return edit(deleteLines(editor_->text(), caret.anchor, caret.cursor));               // Ctrl+Shift+K
         default: return false;
     }
 }

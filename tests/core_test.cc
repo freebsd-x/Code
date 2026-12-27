@@ -146,6 +146,91 @@ TEST(Edit, LinesMovedUpAndDown) {
     EXPECT_EQ(moveLines("a\nb", 2, 2, true).text, "a\nb");       // the last can't go down
 }
 
+TEST(Edit, LinesCopiedAndDeleted) {
+    const auto down = copyLines("one\ntwo\n", 1, 1, true);
+    EXPECT_EQ(down.text, "one\none\ntwo\n");
+    EXPECT_EQ(down.from, 5u);
+    const auto up = copyLines("one\ntwo", 4, 7, false);
+    EXPECT_EQ(up.text, "one\ntwo\ntwo");
+    EXPECT_EQ(up.from, 4u);
+    EXPECT_EQ(deleteLines("one\ntwo\nthree", 5, 5).text, "one\nthree");
+    EXPECT_EQ(deleteLines("one\ntwo\nthree", 5, 5).from, 4u);
+    EXPECT_EQ(deleteLines("one\ntwo", 5, 5).text, "one");
+    EXPECT_EQ(deleteLines("one\ntwo", 5, 5).from, 0u);
+    EXPECT_EQ(deleteLines("one\ntwo\n", 0, 5).text, "");
+    EXPECT_EQ(deleteLines("", 0, 0).text, "");
+}
+
+// `code` with | where the caret is (and ^ where the selection began), `c` typed; the same after.
+std::string type(std::string code, char c, std::string_view step = "    ") {
+    size_t anchor = code.find('^');
+    if (anchor != npos) code.erase(anchor, 1);
+    size_t caret = code.find('|');
+    code.erase(caret, 1);
+    if (anchor == npos) anchor = caret;
+    else if (anchor > caret) --anchor;
+    const auto t = typed(code, anchor, caret, c, step);
+    if (!t) return "as ever";
+    code.replace(t->begin, t->end - t->begin, t->put);
+    if (t->anchor != t->caret) code.insert(std::max(t->anchor, t->caret), 1, t->anchor > t->caret ? '^' : '|');
+    code.insert(std::min(t->anchor, t->caret), 1, t->anchor < t->caret ? '^' : '|');
+    return code;
+}
+
+TEST(Edit, ReturnKeepsAndDeepensTheIndent) {
+    EXPECT_EQ(type("  a;|", '\n'), "  a;\n  |");
+    EXPECT_EQ(type("if x {|", '\n'), "if x {\n    |");
+    EXPECT_EQ(type("  f(|)", '\n', "  "), "  f(\n    |\n  )");
+    EXPECT_EQ(type("\tif x {|}", '\n', "\t"), "\tif x {\n\t\t|\n\t}");
+    EXPECT_EQ(type("def f():|", '\n'), "def f():\n    |");
+    EXPECT_EQ(type("  // so:|", '\n'), "  // so:\n  |");
+    EXPECT_EQ(type("a ^b|c", '\n'), "a \n|c");
+}
+
+TEST(Edit, BracketsAndQuotesInPairs) {
+    EXPECT_EQ(type("f|", '('), "f(|)");
+    EXPECT_EQ(type("f|x", '('), "as ever");                // before a word: only the one typed
+    EXPECT_EQ(type("f(|)", '['), "f([|])");
+    EXPECT_EQ(type("f(|)", ')'), "f()|");
+    EXPECT_EQ(type("f(g(x|)", ')'), "as ever");            // one is wanting: it goes in
+    EXPECT_EQ(type("f(|)", '\b'), "f|");
+    EXPECT_EQ(type("f(x|)", '\b'), "as ever");
+    EXPECT_EQ(type("a = |", '"'), "a = \"|\"");
+    EXPECT_EQ(type("a = \"b|\"", '"'), "a = \"b\"|");
+    EXPECT_EQ(type("don|", '\''), "as ever");
+    EXPECT_EQ(type("\"\"|", '"'), "as ever");              // the third of \"\"\"
+    EXPECT_EQ(type("a ^bc| d", '('), "a (^bc|) d");
+    EXPECT_EQ(type("a |bc^ d", '"'), "a \"|bc^\" d");
+    EXPECT_EQ(type("a|", 'x'), "as ever");
+}
+
+TEST(Edit, IndentTakenBack) {
+    EXPECT_EQ(type("  if x {\n      a;\n      |", '}'), "  if x {\n      a;\n  }|");
+    EXPECT_EQ(type("        |", '\b'), "    |");
+    EXPECT_EQ(type("      |x", '\b'), "    |x");
+    EXPECT_EQ(type("a   |", '\b'), "as ever");
+    EXPECT_EQ(type("\t\t|", '\b', "\t"), "as ever");
+    EXPECT_EQ(type("|", '\b'), "as ever");
+}
+
+TEST(Edit, AFilesOwnIndent) {
+    EXPECT_EQ(indentStep("a:\n  b:\n    c\n", "x.yml"), "  ");
+    EXPECT_EQ(indentStep("/*\n * so\n */\nint f() {\n    x;\n", "x.c"), "    ");
+    EXPECT_EQ(indentStep("all:\n\tcc\n", "x"), "\t");
+    EXPECT_EQ(indentStep("", "src/main.go"), "\t");
+    EXPECT_EQ(indentStep("a\n\n", "main.cc"), "    ");
+}
+
+TEST(Edit, TheBracketsAtTheCaret) {
+    using P = std::pair<size_t, size_t>;
+    EXPECT_EQ(bracketsAt("f(x)", 2), P(1, 3));               // after the first
+    EXPECT_EQ(bracketsAt("f(x)", 1), P(1, 3));               // before it
+    EXPECT_EQ(bracketsAt("f(x)", 4), P(1, 3));
+    EXPECT_EQ(bracketsAt("f(x)", 0), P(npos, npos));
+    EXPECT_EQ(bracketsAt("f(x", 2), P(npos, npos));
+    EXPECT_EQ(bracketsAt("", 0), P(npos, npos));
+}
+
 // ── A project's files ──
 
 struct Folder {
