@@ -731,3 +731,37 @@ TEST(Libraries, AnyTextIsSurvived) {
     }
     EXPECT_GT(added, 100);
 }
+
+TEST(Libraries, WhatAProjectHas) {
+    char at[] = "/tmp/code-libs.XXXXXX";
+    ASSERT_NE(nullptr, ::mkdtemp(at));
+    const int top = ::open(at, O_RDONLY | O_DIRECTORY);
+    ASSERT_GE(top, 0);
+    for (const char* f : {"subprojects", "subprojects/box2d-2.4.1"}) ASSERT_EQ(0, ::mkdirat(top, f, 0755));
+    ASSERT_TRUE(code::saveText(top, "subprojects/box2d.wrap", "[wrap-file]\ndirectory = box2d-2.4.1\nwrapdb_version = 2.4.1-4\n\n[provide]\nbox2d = box2d_dep\n"));
+    ASSERT_TRUE(code::saveText(top, "subprojects/box2d-2.4.1/LICENSE", "Permission is hereby granted, free of charge, to any person obtaining a copy"));
+    ASSERT_TRUE(code::saveText(top, "subprojects/box2d-2.4.1/LICENSE.build", "GNU General Public License"));
+    ASSERT_TRUE(code::saveText(top, "subprojects/fmt.wrap", "[wrap-file]\ndirectory = fmt-11\n"));
+    const std::string meson = "executable('game', 'main.cc', dependencies : [dependency('box2d')])\n";
+    const auto had = code::lib::allHad(top, meson, "game");
+    ASSERT_EQ(2u, had.size());
+    EXPECT_EQ("box2d", had[0].name);
+    EXPECT_EQ("2.4.1-4", had[0].wrap.version);
+    EXPECT_EQ("MIT", had[0].licence.name);
+    EXPECT_EQ("subprojects/box2d-2.4.1/LICENSE", had[0].licence_file);
+    EXPECT_TRUE(had[0].here && had[0].used);
+    EXPECT_FALSE(had[1].here || had[1].used);                  // its source isn't fetched
+    EXPECT_FALSE(code::lib::readHad(top, "../x", meson, "game"));
+    ::close(top);
+    ASSERT_EQ(0, std::system(("rm -r " + std::string(at)).c_str()));
+}
+
+TEST(Libraries, TheLinesShownBeforeTheyreWritten) {
+    const std::string was = "project('a', 'cpp')\nexecutable('a', 'a.cc',\n  install : true)\n";
+    const auto now = code::lib::with(was, "a", "fmt");
+    ASSERT_TRUE(now);
+    const std::string shown = code::lib::changedLines(was, *now);
+    EXPECT_NE(std::string::npos, shown.find("dependency('fmt'"));
+    EXPECT_EQ(std::string::npos, shown.find("project"));
+    EXPECT_EQ("", code::lib::changedLines(was, was));
+}

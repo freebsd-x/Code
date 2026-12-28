@@ -16,6 +16,7 @@
 #include "examples.h"
 #include "files.h"
 #include "git.h"
+#include "libraries.h"
 #include "project.h"
 #include "quick_open.h"
 #include "runner.h"
@@ -116,6 +117,8 @@ public:
         runner_.refused = [this] { say(tr("The desktop didn't start it. Open the folder again."), true); };
         git_.printed = [this](std::string_view text) { git_said_ += text; };
         git_.ended = git_.refused = [this] { gitEnded(); };
+        lib_.printed = [this](std::string_view text) { lib_said_ += text; };
+        lib_.ended = lib_.refused = [this] { libraryEnded(); };
     }
     ~Window() override {
         stop_looking_ = true;
@@ -128,7 +131,7 @@ public:
         if (!bus) return;
         bus->OnBroadcast([this](const fbx::shared::XBusMessage& m) {
             if (MediaFolder::isRevoked(m)) return takenBack();
-            runner_.heard(m), git_.heard(m);
+            runner_.heard(m), git_.heard(m), lib_.heard(m);
         });
         // The SDK's examples: their folder is opened now, before the sandbox; read, and no more.
         const char* sdk = std::getenv("FBX_SDK_DIR");
@@ -195,6 +198,16 @@ private:
     bool git_asked_ = false, committing_ = false;
     std::set<std::string> left_out_;                  // of the next commit
     std::string message_;
+
+    // The project's libraries, a page of its own.
+    bool libraries_ = false;
+    Runner lib_;
+    std::string lib_said_, lib_doing_, lib_wanted_;
+    std::function<void(const std::string&)> lib_done_;
+    std::vector<std::string> lib_names_;              // Meson's public list
+    std::vector<lib::Had> had_;
+    std::string chosen_;                              // of had_, to be added: not in the app yet
+    std::shared_ptr<TextInputWidget> lib_field_;
 
     std::shared_ptr<MultilineTextInputWidget> editor_, output_;
     std::shared_ptr<ScrollViewWidget> editor_scroll_, output_scroll_;
@@ -274,11 +287,13 @@ private:
     void forget() {
         endLooking();
         git_jobs_.clear(), git_job_.reset();
-        if (XBusClient* bus = XApplication::getBus()) git_.stop(*bus);
+        lib_done_ = nullptr;
+        if (XBusClient* bus = XApplication::getBus()) git_.stop(*bus), lib_.stop(*bus);
         setState([this] {
             docs_.clear(), active_ = 0, in_field_ = nullptr, tree_.clear(), files_.clear(), hits_.clear(), searched_ = false;
             quick_ = false, naming_ = Naming::None, panel_ = false, problems_.clear(), doing_.clear(), failed_ = false;
-            top_ = UniqueFd(), folder_.clear(), listing_ = false;
+            top_ = UniqueFd(), folder_.clear(), listing_ = libraries_ = false;
+            had_.clear(), chosen_.clear(), lib_doing_.clear();
             changes_.reset(), git_asked_ = committing_ = false, left_out_.clear(), message_.clear(), message_field_ = nullptr;
         });
         (void)editor_->swapSession({});
@@ -292,7 +307,7 @@ private:
         setState([this] {
             top_ = UniqueFd();
             tree_.clear(), files_.clear(), quick_ = false, naming_ = Naming::None;
-            git_jobs_.clear(), changes_.reset(), git_asked_ = false;
+            git_jobs_.clear(), changes_.reset(), git_asked_ = libraries_ = false;
         });
         say(tr("The folder was taken back in Settings."), true);
     }
@@ -357,7 +372,7 @@ private:
                 if (in_field_) in_field_->kept = std::move(before);
                 in_field_ = next;
             }
-            active_ = at, quick_ = false, listing_ = false;
+            active_ = at, quick_ = false, listing_ = libraries_ = false;
             editor_->setTabText(next->step);
             others_.clear(), markPlaces();
             tree_.openTo(docs_[at]->path);
@@ -626,6 +641,121 @@ private:
         }});
     }
 
+    // ── Libraries ──
+    // meson.build as it is now, and the program in it that gets the library.
+    [[nodiscard]] std::string mesonBuild() const {
+        std::string text;
+        if (top_) (void)readText(top_.get(), "meson.build", text);
+        return text;
+    }
+    void showLibraries() {
+        if (!top_) return;
+        ifTrusted("Libraries are fetched by Meson, and a library's own build runs with your app's. Reading and editing its files doesn't need this.", [this] {
+            lib_field_ = nullptr;
+            setState([this] { libraries_ = true, listing_ = quick_ = false; });
+            lookAtLibraries();
+            if (lib_names_.empty()) askMeson(lib::listCommand(), tr("Getting the list…"), [this](const std::string& said) {
+                auto names = endedWith(said) == 0 ? lib::namesIn(plain(said)) : std::vector<std::string>();
+                if (names.empty()) say(tr("Couldn't get the list. Is the computer online, and is Meson installed?"), true);
+                setState([&] { lib_names_ = std::move(names); });
+            });
+        });
+    }
+    void lookAtLibraries() {
+        if (!top_) return;
+        const std::string meson = mesonBuild();
+        setState([&] {
+            had_ = lib::allHad(top_.get(), meson, programIn(meson));
+            if (std::none_of(had_.begin(), had_.end(), [this](const lib::Had& h) { return h.name == chosen_ && !h.used; })) chosen_.clear();
+            tree_.read(top_.get());
+        });
+    }
+    void askMeson(const std::string& command, std::string doing, std::function<void(const std::string&)> done) {
+        XBusClient* bus = XApplication::getBus();
+        const std::string whole = wrapped(command, under_);
+        if (!bus || !top_ || lib_.running()) return;
+        if (whole.empty()) return say(tr("That command is too long."), true);
+        lib_said_.clear(), lib_done_ = std::move(done);
+        setState([&] { lib_doing_ = std::move(doing); });
+        say("");
+        lib_.start(*bus, whole);
+    }
+    void libraryEnded() {
+        const std::string said = std::exchange(lib_said_, {});
+        const auto done = std::exchange(lib_done_, nullptr);      // (none: its folder was closed)
+        setState([this] { lib_doing_.clear(); });
+        if (done) done(said);
+    }
+    // Its source comes into subprojects/, to be looked at; the app doesn't have it yet.
+    void getLibrary(const std::string& name) {
+        if (lib_.running()) return;
+        if (std::any_of(had_.begin(), had_.end(), [&](const lib::Had& h) { return h.name == name && h.here; })) return setState([&] { chosen_ = name; lookAtLibraries(); });
+        // (Its .wrap without the source, as a project from Git has it: that one is what's fetched.)
+        const bool wrap = stampOf(top_.get(), "subprojects/" + name + ".wrap").size >= 0;
+        askMeson(wrap ? "meson subprojects download " + name : lib::getCommand(name), trf("Getting {0}…", {name}), [this, name, wrap](const std::string& said) {
+            const std::string meson = mesonBuild();
+            const auto had = top_ ? lib::readHad(top_.get(), name, meson, programIn(meson)) : std::nullopt;
+            if (endedWith(said) != 0 || !had || !had->here) {
+                if (!wrap) dropLibrary(name);
+                output_->setText(plain(said));
+                return say(trf("Couldn't get {0}.", {name}), true);
+            }
+            setState([&] { chosen_ = name; });
+            lookAtLibraries();
+        });
+    }
+    // Its files leave the project.
+    void dropLibrary(const std::string& name) {
+        if (!top_ || !lib::goodName(name)) return;
+        const auto had = lib::readHad(top_.get(), name, "", "");
+        const std::string source = had ? "subprojects/" + had->wrap.folder : "";
+        // (Another library may have the same source.)
+        const bool shared = had && std::any_of(had_.begin(), had_.end(), [&](const lib::Had& h) { return h.name != name && h.wrap.folder == had->wrap.folder; });
+        if (had && had->here && !shared && !removeAll(top_.get(), source)) return say(trf("Couldn't delete {0}: {1}", {source, words(errno)}), true);
+        (void)::unlinkat(top_.get(), ("subprojects/" + name + ".wrap").c_str(), 0);
+        lookAtLibraries(), listFiles(), lookAtGit();
+    }
+    // meson.build with the change, in its tab, so that it's seen there and can be undone.
+    bool changeMesonBuild(const std::string& now) {
+        for (const auto& d : docs_)
+            if (d->edited && d->path == "meson.build") { say(tr("Save or close the changed files first."), true); return false; }
+        for (size_t i = docs_.size(); i-- > 0;)
+            if (docs_[i]->path == "meson.build" && !(stampOf(top_.get(), "meson.build") == docs_[i]->stamp)) close(i);      // (as it was before another program's change)
+        open("meson.build");
+        const DocPtr d = shown();
+        if (!d || d->path != "meson.build") return false;
+        const std::string was = editor_->text();
+        size_t head = 0;
+        while (head < std::min(was.size(), now.size()) && was[head] == now[head]) ++head;
+        put({now, head, head});
+        save(d);
+        return !d->edited;
+    }
+    void addLibrary(const lib::Had& had) {
+        const std::string meson = mesonBuild();
+        const auto now = lib::with(meson, programIn(meson), had.wrap.provides.front());
+        if (!now || !changeMesonBuild(*now)) return;
+        setState([this] { chosen_.clear(); });
+        lookAtLibraries();
+        say(trf("{0} is in the app. Build it, then use its #include in your files.", {had.name}));
+    }
+    void takeOut(const lib::Had& had) {
+        std::string meson = mesonBuild();
+        const std::string program = programIn(meson);
+        for (const std::string& p : had.wrap.provides) {
+            if (!lib::uses(meson, program, p)) continue;
+            const auto now = lib::without(meson, program, p);
+            if (!now) { open("meson.build"); return say(trf("Take {0} out of meson.build yourself: it's written there in a way of its own.", {had.name}), true); }
+            meson = *now;
+        }
+        Dialog::show(trf("Take {0} out of the app?", {had.name}), tr("Its line in meson.build and its files in the subprojects folder are removed. You can add it again."),
+                     {{tr("Cancel"), nullptr, true}, {tr("Take Out"), [this, had, meson] {
+                         if (!top_ || (had.used && !changeMesonBuild(meson))) return;
+                         dropLibrary(had.name);
+                         say(trf("{0} is out of the app.", {had.name}));
+                     }}});
+    }
+
     // ── Editing for code ──
     // Where the other cursors are; with one, the bracket at it and its partner.
     void markPlaces() {
@@ -710,6 +840,8 @@ private:
     std::shared_ptr<Widget> build() override;
     std::shared_ptr<Widget> firstPage();
     std::shared_ptr<Widget> bar();
+    std::shared_ptr<Widget> librariesPage();
+    std::shared_ptr<Widget> chosenLibrary(const lib::Had& had);
     std::shared_ptr<Widget> sidePanel();
     std::shared_ptr<Widget> fileList();
     std::shared_ptr<Widget> findList();
@@ -745,6 +877,8 @@ std::shared_ptr<Widget> Window::bar() {
         Button(tr("Open Folder"), [this] { choose(); }).padding(8),
         Button(tr("Examples"), [this] { setState([this] { listing_ = !listing_; }); }).padding(8).enabled(!examples_.empty() && !folder_.empty()),
         Button(tr("Go to File"), [this] { showQuick(); }).padding(8).enabled(static_cast<bool>(top_)),
+        when(top_ && stampOf(top_.get(), "meson.build").size >= 0,
+             Button(tr("Libraries"), [this] { libraries_ ? setState([this] { libraries_ = false; }) : showLibraries(); }).padding(8)),
         Button(tr("Save"), [this] { save(shown()); }).padding(8).enabled(d && d->edited),
         Fill(),
         Text(doing_).with([this](TextWidget& t) { t.setColor(failed_ ? ThemeRole::Danger : ThemeRole::TextSecondary); }),
@@ -787,6 +921,75 @@ std::shared_ptr<Widget> Window::firstPage() {
         }),
         Fill(),
     }.gap(12).cross(CrossAxisAlignment::Center), Fill() }.grow();
+}
+
+// What it is, what it asks, and the line that puts it in the app: shown before anything is written.
+std::shared_ptr<Widget> Window::chosenLibrary(const lib::Had& had) {
+    const std::string meson = mesonBuild(), program = programIn(meson);
+    const auto now = lib::with(meson, program, had.wrap.provides.front());
+    auto card = Column{
+        Text(had.name + "  " + had.wrap.version, TextRole::BodyStrong),
+        Row{ Text(had.licence.name.empty() ? tr("Its licence isn't one Code knows. Read it first.") : trf("Licence: {0}", {had.licence.name}), TextRole::Body).grow(),
+             when(!had.licence_file.empty(), Button(tr("Read It"), [this, had] { open(had.licence_file); }).padding(6)) }.gap(8).cross(CrossAxisAlignment::Center),
+        when(had.licence.shares, Text(tr("This licence asks something of the apps the library goes into, such as giving out their source. Read it before you give your app to others."), TextRole::Body)
+                                     .with([](TextWidget& t) { t.setColor(ThemeRole::Danger); })),
+        Text(tr(now ? "This is what changes in meson.build:" : "Your meson.build is written in a way of its own. Put this among the program's dependencies:"), TextRole::Caption),
+        Text(now ? lib::changedLines(meson, *now) : lib::asWritten(had.wrap.provides.front()), TextRole::Body),
+        Text(tr("Its build runs with your rights, as your app's does."), TextRole::Caption),
+        Row{ when(now.has_value(), Button(tr("Add to the App"), [this, had] { addLibrary(had); }).padding(8)),
+             Button(tr("Don't Add"), [this, had] { setState([this] { chosen_.clear(); }); dropLibrary(had.name); }).padding(8) }.gap(8),
+    }.gap(10).padding(14);
+    card->setBackgroundColor(ThemeRole::SurfaceRaised);
+    return card;
+}
+
+std::shared_ptr<Widget> Window::librariesPage() {
+    if (!lib_field_) {
+        lib_field_ = std::make_shared<TextInputWidget>(lib_wanted_);
+        lib_field_->setPlaceholder(tr("Part of a library's name"));
+        lib_field_->setPadding(8);
+        lib_field_->setFlexGrow(1);
+        lib_field_->setAutofocus(true);
+        lib_field_->setOnChanged([this](const std::string& t) { setState([&] { lib_wanted_ = t; }); });
+    }
+    const bool busy = lib_.running();
+    const auto found = std::make_shared<std::vector<std::string>>();
+    std::string wanted;
+    for (const char c : lib_wanted_) wanted += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    std::vector<ListRow> rows;
+    for (const std::string& n : lib_names_) {
+        std::string low;
+        for (const char c : n) low += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (low.find(wanted) == std::string::npos) continue;
+        ListRow row;
+        row.text = n;
+        rows.push_back(std::move(row)), found->push_back(n);
+    }
+    auto list = std::make_shared<ListViewWidget>();
+    list->setRows(std::move(rows));
+    list->setPlain(true);
+    list->setAccessibilityLabel(tr("Libraries in Meson's list"));
+    list->setOnOpen([this, found](size_t i) { if (i < found->size()) getLibrary((*found)[i]); });
+    const auto chosen = std::find_if(had_.begin(), had_.end(), [this](const lib::Had& h) { return h.name == chosen_; });
+    return Row{ Fill(), Column{
+        Row{ Text(tr("Libraries"), TextRole::Title).grow(), Button(tr("Close"), [this] { setState([this] { libraries_ = false; }); toText(); }).padding(8) }.cross(CrossAxisAlignment::Center),
+        Text(tr("A library is added to this project only. It goes inside your app, so whoever installs the app needs nothing more."), TextRole::Body),
+        when(!had_.empty(), Text(tr("In this project"), TextRole::BodyStrong)),
+        each(had_, [this, busy](const lib::Had& h) {
+            return Row{ Column{ Text(h.name, TextRole::Body),
+                                Text(h.wrap.version + (h.licence.name.empty() ? "" : "  ·  " + h.licence.name) + (h.used ? "" : "  ·  " + tr("not in the app")), TextRole::Caption) }.gap(2).grow(),
+                        when(!h.used, Button(tr("Look"), [this, h] { getLibrary(h.name); }).padding(6).enabled(!busy)),
+                        Button(tr("Take Out"), [this, h] { takeOut(h); }).padding(6).enabled(!busy) }
+                .gap(8).cross(CrossAxisAlignment::Center).key(h.name);
+        }),
+        chosen == had_.end() ? std::shared_ptr<Widget>(Column{
+            Text(tr("Add a library"), TextRole::BodyStrong),
+            Row{ lib_field_ },
+            Text(!lib_doing_.empty() ? lib_doing_ : trf("{0} libraries. Click one to see its licence before it's added.", {std::to_string(found->size())}), TextRole::Caption),
+            Scroll(list).grow().key("libraries"),
+        }.gap(8).grow()) : chosenLibrary(*chosen),
+        when(chosen != had_.end(), Fill()),
+    }.gap(12).padding(16).size(620, 0), Fill() }.grow();
 }
 
 std::shared_ptr<Widget> Window::fileList() {
@@ -1025,6 +1228,8 @@ std::shared_ptr<Widget> Window::build() {
     std::shared_ptr<Widget> middle;
     if (folder_.empty() || listing_) {
         middle = firstPage();
+    } else if (libraries_) {
+        middle = librariesPage();
     } else {
         std::vector<std::string> names;
         for (const auto& d : docs_) names.push_back((d->edited ? "* " : "") + nameOf(d->path));
@@ -1057,8 +1262,8 @@ bool Window::key(const InputMessage& e) {
                 setState([this] { others_.clear(), markPlaces(); });
                 return true;
             }
-            if (!quick_ && !listing_ && naming_ == Naming::None) return false;
-            setState([this] { quick_ = listing_ = false, naming_ = Naming::None; });
+            if (!quick_ && !listing_ && !libraries_ && naming_ == Naming::None) return false;
+            setState([this] { quick_ = listing_ = libraries_ = false, naming_ = Naming::None; });
             toText();
             return true;
         case 25: if (!ctrl) return false; showQuick(); return true;                   // Ctrl+P

@@ -23,7 +23,7 @@ struct Item {
 // Folders nobody edits by hand: not walked for "open by name" or "find in files" (the tree
 // still shows them, to be opened by a click).
 [[nodiscard]] inline bool passedOver(std::string_view name) {
-    for (const std::string_view n : {".git", "build", "builddir", "out", "node_modules", "target", ".cache", "__pycache__", ".venv", "dist"})
+    for (const std::string_view n : {".git", "build", "builddir", "out", "node_modules", "subprojects", "target", ".cache", "__pycache__", ".venv", "dist"})
         if (name == n) return true;
     return false;
 }

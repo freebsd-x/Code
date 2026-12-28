@@ -2,6 +2,8 @@
 // library's .wrap, its licence, and the line in meson.build that uses it. No window, nothing run here.
 #pragma once
 
+#include "project.h"
+
 #include <algorithm>
 #include <cctype>
 #include <optional>
@@ -294,6 +296,60 @@ using Span = std::pair<size_t, size_t>;     // from, one past
         return s;
     }
     return std::nullopt;
+}
+
+// ── The project's own ──
+struct Had {
+    std::string name;
+    Wrap wrap;
+    bool here = false;                      // its source is in subprojects/
+    Licence licence;
+    std::string licence_file;               // from the project's top; "": it has none at its top
+    bool used = false;                      // the program asks for it
+};
+[[nodiscard]] inline std::optional<Had> readHad(int top, const std::string& name, std::string_view meson, std::string_view program) {
+    std::string text;
+    if (!goodName(name) || !readText(top, "subprojects/" + name + ".wrap", text)) return std::nullopt;
+    const auto wrap = readWrap(name, text);
+    if (!wrap) return std::nullopt;
+    Had had;
+    had.name = name, had.wrap = *wrap;
+    const std::string in = "subprojects/" + wrap->folder;
+    for (const Item& item : itemsIn(top, in)) {
+        had.here = true;
+        if (item.folder || !isLicenceFile(item.name) || !readText(top, in + "/" + item.name, text)) continue;
+        const Licence l = licenceOf(text);
+        // (Of several, the one that asks for more; else the first that's known.)
+        if (had.licence_file.empty() || (l.shares && !had.licence.shares) || (had.licence.name.empty() && !l.name.empty()))
+            had.licence = l, had.licence_file = in + "/" + item.name;
+    }
+    for (const std::string& p : wrap->provides) had.used = had.used || uses(meson, program, p);
+    return had;
+}
+[[nodiscard]] inline std::vector<Had> allHad(int top, std::string_view meson, std::string_view program) {
+    std::vector<Had> all;
+    for (const Item& item : itemsIn(top, "subprojects"))
+        if (!item.folder && item.name.ends_with(".wrap"))
+            if (auto had = readHad(top, item.name.substr(0, item.name.size() - 5), meson, program)) all.push_back(std::move(*had));
+    return all;
+}
+
+// The lines of `now` that aren't as they were, to be shown before they're written.
+[[nodiscard]] inline std::string changedLines(std::string_view was, std::string_view now) {
+    const size_t least = std::min(was.size(), now.size());
+    size_t head = 0, tail = 0;
+    while (head < least && was[head] == now[head]) ++head;
+    while (tail < least - head && was[was.size() - 1 - tail] == now[now.size() - 1 - tail]) ++tail;
+    if (head + tail >= now.size()) return {};
+    const size_t before = head == 0 ? std::string_view::npos : now.rfind('\n', head - 1);
+    const size_t from = before == std::string_view::npos ? 0 : before + 1, to = now.find('\n', now.size() - tail);
+    return std::string(now.substr(from, to == std::string_view::npos ? to : to - from));
+}
+
+// What's run in the project's folder, by meson: nothing of the library's own runs in these.
+[[nodiscard]] inline std::string listCommand() { return "meson wrap list"; }
+[[nodiscard]] inline std::string getCommand(const std::string& name) {
+    return goodName(name) ? "mkdir -p subprojects && meson wrap install " + name + " && meson subprojects download " + name : std::string();
 }
 
 }  // namespace code::lib
