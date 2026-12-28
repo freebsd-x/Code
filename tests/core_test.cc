@@ -5,6 +5,7 @@
 #include "../src/examples.h"
 #include "../src/files.h"
 #include "../src/git.h"
+#include "../src/libraries.h"
 #include "../src/project.h"
 #include "../src/quick_open.h"
 #include "../src/tree.h"
@@ -613,4 +614,120 @@ TEST(Git, ACommitHasTheFilesChosenAndNoOthers) {
     EXPECT_EQ(git::shownIn(ran(d, git::shownCommand("one.txt"), in)), "changed\n");
     EXPECT_FALSE(git::shownIn(ran(d, git::shownCommand("new\nline"), in)));
     for (const auto& c : status().changes) EXPECT_TRUE(c.path != "one.txt" && c.path != "above.txt") << c.path;
+}
+
+// ── Libraries ──
+
+TEST(Libraries, TheListsNamesAndNothingElse) {
+    EXPECT_EQ((std::vector<std::string>{"box2d", "nlohmann_json", "libpng"}),
+              lib::namesIn("box2d\n  nlohmann_json\nWARNING: old list\nlibpng\n; rm -rf /\n'quoted'\n-o\n../up\n"));
+}
+
+TEST(Libraries, AWrapSaysItsVersionFolderAndNames) {
+    const auto w = lib::readWrap("box2d", "[wrap-file]\ndirectory = box2d-2.4.1\nsource_hash = d6b4\nwrapdb_version = 2.4.1-4\n\n[provide]\nbox2d = box2d_dep\n");
+    ASSERT_TRUE(w);
+    EXPECT_EQ("2.4.1-4", w->version);
+    EXPECT_EQ("box2d-2.4.1", w->folder);
+    EXPECT_EQ(std::vector<std::string>{"box2d"}, w->provides);
+    const auto g = lib::readWrap("gtest", "[wrap-file]\ndirectory = googletest-1.18.0\n[provide]\ndependency_names = gtest_main, gmock, gtest\nprogram_names = x\n");
+    ASSERT_TRUE(g);
+    EXPECT_EQ("gtest", g->provides.front());                 // the one with its own name
+    EXPECT_EQ(3u, g->provides.size());
+    const auto plain = lib::readWrap("foo", "[wrap-file]\nsource_url = https://example.org\n");
+    ASSERT_TRUE(plain);
+    EXPECT_EQ("foo", plain->folder);
+    EXPECT_EQ(std::vector<std::string>{"foo"}, plain->provides);
+    EXPECT_FALSE(lib::readWrap("foo", "[wrap-file]\ndirectory = ../../home\n"));
+    EXPECT_FALSE(lib::readWrap("foo; rm x", "[wrap-file]\n"));
+    EXPECT_FALSE(lib::readWrap("foo", "not a wrap"));
+}
+
+TEST(Libraries, LicencesByTheirWords) {
+    const auto named = [](std::string_view t) { return lib::licenceOf(t).name; };
+    EXPECT_EQ("MIT", named("MIT License\n\nPermission is hereby granted, free of charge, to any\nperson obtaining a copy of this"));
+    EXPECT_EQ("zlib", named("3. This notice may not be removed. 2. Altered source versions must be plainly\nmarked as such"));
+    EXPECT_EQ("BSD, 3 clauses", named("Redistribution and use in source and binary forms, with ... Neither the name of"));
+    EXPECT_EQ("BSD, 2 clauses", named("Redistribution and use in source and binary forms, with or without"));
+    EXPECT_EQ("Apache 2.0", named("Apache License\n   Version 2.0, January 2004"));
+    EXPECT_FALSE(lib::licenceOf("Apache License\n   Version 2.0, January 2004").shares);
+    const auto gpl = lib::licenceOf("GNU GENERAL PUBLIC LICENSE\n  Version 3, 29 June 2007 ... use the GNU Lesser General Public License instead");
+    EXPECT_EQ("GPL 3", gpl.name);
+    EXPECT_TRUE(gpl.shares);
+    const auto lgpl = lib::licenceOf("GNU LESSER GENERAL PUBLIC LICENSE\n Version 2.1, February 1999 ... the ordinary GNU General Public License");
+    EXPECT_EQ("LGPL 2.1", lgpl.name);
+    EXPECT_TRUE(lgpl.shares);
+    EXPECT_TRUE(lib::licenceOf("Mozilla Public License Version 2.0").shares);
+    // Two in a file: the one that asks for more is said.
+    EXPECT_TRUE(lib::licenceOf("Permission is hereby granted, free of charge, to any person obtaining a copy ... or the GNU General Public License version 2").shares);
+    EXPECT_EQ("", named("You may use this if you are nice."));
+    EXPECT_TRUE(lib::isLicenceFile("LICENSE") && lib::isLicenceFile("License.txt") && lib::isLicenceFile("COPYING.LIB"));
+    EXPECT_FALSE(lib::isLicenceFile("LICENSE.build") || lib::isLicenceFile("README.md"));
+}
+
+namespace {
+const std::string kBox = lib::asWritten("box2d");
+}
+
+TEST(Libraries, AddedToTheStartersMesonBuild) {
+    const std::string starter =
+        "# executable('other', 'x.cc')\nproject('hello', 'cpp')\n\nexecutable('hello', 'src/main.cc',\n"
+        "  dependencies : dependency('fbx-ui', include_type : 'system'))\n";
+    const auto one = lib::with(starter, "hello", "box2d");
+    ASSERT_TRUE(one);
+    EXPECT_EQ("# executable('other', 'x.cc')\nproject('hello', 'cpp')\n\nexecutable('hello', 'src/main.cc',\n"
+              "  dependencies : [dependency('fbx-ui', include_type : 'system'), " + kBox + "])\n", *one);
+    EXPECT_TRUE(lib::uses(*one, "hello", "box2d"));
+    EXPECT_TRUE(lib::uses(*one, "hello", "fbx-ui"));
+    EXPECT_FALSE(lib::uses(starter, "hello", "box2d"));
+    EXPECT_EQ(one, lib::with(*one, "hello", "box2d"));        // once is enough
+    const auto two = lib::with(*one, "hello", "fmt");
+    ASSERT_TRUE(two);
+    EXPECT_EQ(one, lib::without(*two, "hello", "fmt"));       // and out again, the rest as it was
+}
+
+TEST(Libraries, AddedHoweverItsWritten) {
+    const auto with = [](std::string_view m) { return lib::with(m, "a", "box2d").value_or("no"); };
+    EXPECT_EQ("executable('a', 'a.cc',\n  dependencies : " + kBox + ")", with("executable('a', 'a.cc')"));
+    EXPECT_EQ("executable('a',\n    'a.cc',\n    dependencies : " + kBox + ",\n)", with("executable('a',\n    'a.cc',\n)"));
+    EXPECT_EQ("executable('a', 'a.cc', dependencies : [" + kBox + "])", with("executable('a', 'a.cc', dependencies : [])"));
+    EXPECT_EQ("executable('a', 'a.cc', dependencies : [x, y, " + kBox + "])", with("executable('a', 'a.cc', dependencies : [x, y])"));
+    EXPECT_EQ("executable('a', 'a.cc', dependencies : [\n  x,  # ] not the end\n  y, " + kBox + ",\n], install : true)",
+              with("executable('a', 'a.cc', dependencies : [\n  x,  # ] not the end\n  y,\n], install : true)"));
+    EXPECT_EQ("executable('a', 'a.cc', dependencies : [deps, " + kBox + "])", with("executable('a', 'a.cc', dependencies : deps)"));
+    // Another program's is left alone, and so is what's in a string or a comment.
+    EXPECT_EQ("executable('b', 'b.cc')\nexecutable('a', 'a.cc',\n  dependencies : " + kBox + ")", with("executable('b', 'b.cc')\nexecutable('a', 'a.cc')"));
+    EXPECT_EQ("x = 'executable(\\'a\\', '\nexecutable('a', 'a)b.cc',\n  dependencies : " + kBox + ")", with("x = 'executable(\\'a\\', '\nexecutable('a', 'a)b.cc')"));
+    // What can't be done surely isn't done.
+    for (const char* m : {"", "executable(name, 'a.cc')", "executable('a', 'a.cc'", "executable('a', 'a.cc', dependencies : [x] + y)",
+                          "executable('a', 'a.cc', dependencies : c ? x : y)", "my_executable('a', 'a.cc')", "# executable('a', 'a.cc')"})
+        EXPECT_EQ("no", with(m)) << m;
+    EXPECT_FALSE(lib::with("executable('a', 'a.cc')", "a", "x'), evil('"));
+}
+
+TEST(Libraries, TakenOutAgain) {
+    const auto out = [](const std::string& m) { return lib::without(m, "a", "box2d").value_or("no"); };
+    EXPECT_EQ("executable('a', dependencies : [x])", out("executable('a', dependencies : [x, " + kBox + "])"));
+    EXPECT_EQ("executable('a', dependencies : [x])", out("executable('a', dependencies : [" + kBox + ", x])"));
+    EXPECT_EQ("executable('a', dependencies : [x, y])", out("executable('a', dependencies : [x, dependency('box2d'), y])"));
+    EXPECT_EQ("executable('a', dependencies : [])", out("executable('a', dependencies : [" + kBox + "])"));
+    EXPECT_EQ("executable('a', dependencies : [])", out("executable('a', dependencies : " + kBox + ")"));
+    EXPECT_EQ("no", out("executable('a', dependencies : [x,  # why x\n  " + kBox + "])"));       // a note would go too
+    EXPECT_EQ("no", out("executable('a', dependencies : [x])"));
+    EXPECT_EQ("no", out("executable('a', dependencies : box2d_dep)"));
+}
+
+// Whatever is in the file: nothing is read past its end, and what's added is found again.
+TEST(Libraries, AnyTextIsSurvived) {
+    std::mt19937 rng(20261228);
+    const std::vector<std::string> bits = {"executable", "(", ")", "[", "]", "'a'", "'", "'''", ",", ":", "#", "\n", " ", "dependencies", "dependency('box2d')", "x", "\\", "{", "}", "+"};
+    int added = 0;
+    for (int i = 0; i < 20000; ++i) {
+        std::string m = i % 2 ? "executable('a', " : "";
+        for (int n = static_cast<int>(rng() % 14); n > 0; --n) m += bits[rng() % bits.size()];
+        if (i % 2) m += ")";
+        (void)lib::readWrap("a", m);
+        (void)lib::without(m, "a", "box2d");
+        if (const auto s = lib::with(m, "a", "box2d")) { ++added; EXPECT_TRUE(lib::uses(*s, "a", "box2d")) << m << "\n→ " << *s; }
+    }
+    EXPECT_GT(added, 100);
 }
