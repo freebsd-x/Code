@@ -337,6 +337,11 @@ private:
     }
 
     // ── The files ──
+    [[nodiscard]] static size_t placeOf(const std::string& t, int line, int column) {
+        size_t start = 0;
+        for (int l = 1; l < line && start < t.size(); ++l) start = std::min(lineEnd(t, start) + 1, t.size());
+        return std::min(start + static_cast<size_t>(std::max(column, 1) - 1), lineEnd(t, start));
+    }
     void open(const std::string& path, int line = 0, int column = 1) {
         size_t at = 0;
         while (at < docs_.size() && docs_[at]->path != path) ++at;
@@ -346,16 +351,15 @@ private:
             d->stamp = stampOf(top_.get(), path);
             if (!readText(top_.get(), path, d->saved)) return say(trf("{0} can't be shown as text.", {nameOf(path)}), true);
             d->kept.edit.text = d->saved;
+            // (The first file's field isn't in the window yet, to be told by select() below.)
+            if (line > 0) d->kept.edit.anchor = d->kept.edit.cursor = placeOf(d->saved, line, column);
             d->language = syntax::languageOf(path, d->saved);
             d->step = indentStep(d->saved, path);
             docs_.push_back(std::move(d));
         }
         show(at);
         if (line > 0) {
-            const std::string& t = editor_->text();
-            size_t start = 0;
-            for (int l = 1; l < line && start < t.size(); ++l) start = std::min(lineEnd(t, start) + 1, t.size());
-            const size_t caret = std::min(start + static_cast<size_t>(std::max(column, 1) - 1), lineEnd(t, start));
+            const size_t caret = placeOf(editor_->text(), line, column);
             editor_->select(caret, caret);
         }
         toText();
@@ -715,21 +719,20 @@ private:
         (void)::unlinkat(top_.get(), ("subprojects/" + name + ".wrap").c_str(), 0);
         lookAtLibraries(), listFiles(), lookAtGit();
     }
-    // meson.build with the change, in its tab, so that it's seen there and can be undone.
+    // meson.build with the change, written and then shown at it.
     bool changeMesonBuild(const std::string& now) {
         for (const auto& d : docs_)
             if (d->edited && d->path == "meson.build") { say(tr("Save or close the changed files first."), true); return false; }
+        const std::string was = mesonBuild();
+        if (!saveText(top_.get(), "meson.build", now)) { say(trf("Couldn't save {0}: {1}", {"meson.build", words(errno)}), true); return false; }
         for (size_t i = docs_.size(); i-- > 0;)
-            if (docs_[i]->path == "meson.build" && !(stampOf(top_.get(), "meson.build") == docs_[i]->stamp)) close(i);      // (as it was before another program's change)
-        open("meson.build");
-        const DocPtr d = shown();
-        if (!d || d->path != "meson.build") return false;
-        const std::string was = editor_->text();
+            if (docs_[i]->path == "meson.build") close(i);                    // (its tab has the text from before)
         size_t head = 0;
         while (head < std::min(was.size(), now.size()) && was[head] == now[head]) ++head;
-        put({now, head, head});
-        save(d);
-        return !d->edited;
+        const int line = 1 + static_cast<int>(std::count(now.begin(), now.begin() + static_cast<std::ptrdiff_t>(head + (head < now.size() && now[head] == ','  ? 2 : 0)), '\n'));
+        open("meson.build", line);
+        lookAtGit();
+        return true;
     }
     void addLibrary(const lib::Had& had) {
         const std::string meson = mesonBuild();
@@ -923,18 +926,25 @@ std::shared_ptr<Widget> Window::firstPage() {
     }.gap(12).cross(CrossAxisAlignment::Center), Fill() }.grow();
 }
 
+// A text on as many lines as it needs.
+static auto longText(std::string text, TextRole role = TextRole::Body) {
+    return Text(std::move(text), role).with([](TextWidget& t) { t.setWrap(true); });
+}
+
 // What it is, what it asks, and the line that puts it in the app: shown before anything is written.
 std::shared_ptr<Widget> Window::chosenLibrary(const lib::Had& had) {
     const std::string meson = mesonBuild(), program = programIn(meson);
     const auto now = lib::with(meson, program, had.wrap.provides.front());
+    std::vector<std::string> lines;
+    lib::eachLine(now ? lib::changedLines(meson, *now) : lib::asWritten(had.wrap.provides.front()), [&](std::string_view l) { lines.emplace_back(l); });
     auto card = Column{
         Text(had.name + "  " + had.wrap.version, TextRole::BodyStrong),
         Row{ Text(had.licence.name.empty() ? tr("Its licence isn't one Code knows. Read it first.") : trf("Licence: {0}", {had.licence.name}), TextRole::Body).grow(),
              when(!had.licence_file.empty(), Button(tr("Read It"), [this, had] { open(had.licence_file); }).padding(6)) }.gap(8).cross(CrossAxisAlignment::Center),
         when(had.licence.shares, Text(tr("This licence asks something of the apps the library goes into, such as giving out their source. Read it before you give your app to others."), TextRole::Body)
-                                     .with([](TextWidget& t) { t.setColor(ThemeRole::Danger); })),
-        Text(tr(now ? "This is what changes in meson.build:" : "Your meson.build is written in a way of its own. Put this among the program's dependencies:"), TextRole::Caption),
-        Text(now ? lib::changedLines(meson, *now) : lib::asWritten(had.wrap.provides.front()), TextRole::Body),
+                                     .with([](TextWidget& t) { t.setColor(ThemeRole::Danger), t.setWrap(true); })),
+        longText(tr(now ? "This is what changes in meson.build:" : "Your meson.build is written in a way of its own. Put this among the program's dependencies:"), TextRole::Caption),
+        Column{ each(lines, [](const std::string& l) { return longText(l); }) }.gap(2),
         Text(tr("Its build runs with your rights, as your app's does."), TextRole::Caption),
         Row{ when(now.has_value(), Button(tr("Add to the App"), [this, had] { addLibrary(had); }).padding(8)),
              Button(tr("Don't Add"), [this, had] { setState([this] { chosen_.clear(); }); dropLibrary(had.name); }).padding(8) }.gap(8),
@@ -973,7 +983,7 @@ std::shared_ptr<Widget> Window::librariesPage() {
     const auto chosen = std::find_if(had_.begin(), had_.end(), [this](const lib::Had& h) { return h.name == chosen_; });
     return Row{ Fill(), Column{
         Row{ Text(tr("Libraries"), TextRole::Title).grow(), Button(tr("Close"), [this] { setState([this] { libraries_ = false; }); toText(); }).padding(8) }.cross(CrossAxisAlignment::Center),
-        Text(tr("A library is added to this project only. It goes inside your app, so whoever installs the app needs nothing more."), TextRole::Body),
+        longText(tr("A library is added to this project only. It goes inside your app, so whoever installs the app needs nothing more.")),
         when(!had_.empty(), Text(tr("In this project"), TextRole::BodyStrong)),
         each(had_, [this, busy](const lib::Had& h) {
             return Row{ Column{ Text(h.name, TextRole::Body),
@@ -985,7 +995,7 @@ std::shared_ptr<Widget> Window::librariesPage() {
         chosen == had_.end() ? std::shared_ptr<Widget>(Column{
             Text(tr("Add a library"), TextRole::BodyStrong),
             Row{ lib_field_ },
-            Text(!lib_doing_.empty() ? lib_doing_ : trf("{0} libraries. Click one to see its licence before it's added.", {std::to_string(found->size())}), TextRole::Caption),
+            Text(!lib_doing_.empty() ? lib_doing_ : trf("Libraries found: {0}. Click one to see its licence before it's added.", {std::to_string(found->size())}), TextRole::Caption),
             Scroll(list).grow().key("libraries"),
         }.gap(8).grow()) : chosenLibrary(*chosen),
         when(chosen != had_.end(), Fill()),
