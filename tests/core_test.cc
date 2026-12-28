@@ -86,6 +86,31 @@ TEST(BuildOutput, PlacedInTheProjectAndCounted) {
     EXPECT_EQ(n.warnings, 1);
 }
 
+TEST(Output, WhatABuildLacks) {
+    const auto lacks = [](std::string_view line) {
+        const auto p = problemIn(line);
+        const auto m = p ? missingIn(*p) : std::nullopt;
+        return m ? (m->header ? "#" : "") + m->name : "";
+    };
+    EXPECT_EQ(lacks("../src/a.cc:1:10: fatal error: 'box2d/box2d.h' file not found"), "#box2d/box2d.h");
+    EXPECT_EQ(lacks("../src/a.cc:1:10: fatal error: fmt/core.h: No such file or directory"), "#fmt/core.h");
+    EXPECT_EQ(lacks("meson.build:2:36: ERROR: Dependency \"zlib\" not found (tried pkg-config)"), "zlib");
+    EXPECT_EQ(lacks("meson.build:2:36: ERROR: Dependency 'zlib' is required but not found."), "zlib");
+    EXPECT_EQ(lacks("../src/a.cc:1:10: warning: 'x.h' file not found"), "");
+    EXPECT_EQ(lacks("../src/a.cc:3:1: error: use of undeclared identifier 'x'"), "");
+    EXPECT_EQ(lacks("../src/a.cc:3:1: error: '"), "");
+    EXPECT_EQ(lacks("../src/a.cc:3:1: error: '' file not found"), "");
+    EXPECT_EQ(lacks("meson.build:2:1: ERROR: Dependency \"zlib"), "");
+}
+
+TEST(Libraries, TheLikelyNameOfAHeader) {
+    for (const auto& [header, name] : std::initializer_list<std::pair<const char*, const char*>>{
+             {"box2d/box2d.h", "box2d"}, {"zlib.h", "zlib"}, {"zlib", "zlib"}, {"SDL.h", "sdl2"}, {"SDL2/SDL.h", "sdl2"}, {"SDL3/SDL.h", "sdl3"},
+             {"nlohmann/json.hpp", "nlohmann_json"}, {"GL/glew.h", "glew"}, {"entt.hpp", "entt"}, {"png.h", "libpng"}, {"lz4.h", "lz4"},
+             {"Eigen/Dense", "eigen"}, {"../own.h", ""}, {"", ""}, {"/a.h", ""}, {"a b.h", ""}, {".h", ""}})
+        EXPECT_EQ(lib::likelyName(header), name) << header;
+}
+
 // ── Editing ──
 
 TEST(Edit, TheNextLinesIndent) {

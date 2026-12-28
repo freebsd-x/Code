@@ -116,4 +116,26 @@ inline std::vector<Problem> problemsIn(std::string_view output, Count* count = n
     return out;
 }
 
+// What a build stopped for want of, if that's what a problem says: a header, as in its #include
+// ("box2d/box2d.h"), or the name in dependency('…'). Clang's words, gcc's and meson's.
+struct Missing {
+    std::string name;
+    bool header = false;
+};
+[[nodiscard]] inline std::optional<Missing> missingIn(const Problem& p) {
+    if (p.kind != Problem::Kind::Error) return std::nullopt;
+    const std::string_view m = p.message;
+    if (m.starts_with("'")) {
+        const size_t end = m.find('\'', 1);
+        if (end != std::string_view::npos && end > 1 && m.substr(end + 1).starts_with(" file not found")) return Missing{std::string(m.substr(1, end - 1)), true};
+    }
+    if (const size_t end = m.find(": No such file or directory"); end != std::string_view::npos && end > 0 && m.find(' ') > end) return Missing{std::string(m.substr(0, end)), true};
+    for (const std::string_view begin : {"Dependency \"", "Dependency '"}) {
+        if (!m.starts_with(begin)) continue;
+        const size_t end = m.find(begin.back(), begin.size());
+        if (end != std::string_view::npos && end > begin.size() && m.substr(end).find("not found") != std::string_view::npos) return Missing{std::string(m.substr(begin.size(), end - begin.size())), false};
+    }
+    return std::nullopt;
+}
+
 }  // namespace code

@@ -45,6 +45,26 @@ void eachLine(std::string_view text, Each each) {
     return names;
 }
 
+// What to look for in the list when a build misses this header or dependency. A library's header
+// is mostly in a folder of its name, or has its name; the ones that aren't are told here.
+[[nodiscard]] inline std::string likelyName(std::string_view missing) {
+    std::string low;
+    for (const char c : missing) low += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    static constexpr std::pair<std::string_view, std::string_view> kOthers[] = {
+        {"sdl.h", "sdl2"}, {"sdl_image.h", "sdl2_image"}, {"sdl_mixer.h", "sdl2_mixer"}, {"sdl_ttf.h", "sdl2_ttf"},
+        {"gl/glew.h", "glew"}, {"al/", "openal-soft"}, {"png.h", "libpng"}, {"jpeglib.h", "libjpeg-turbo"}, {"turbojpeg.h", "libjpeg-turbo"},
+        {"ft2build.h", "freetype2"}, {"freetype/", "freetype2"}, {"nlohmann/", "nlohmann_json"}, {"webp/", "libwebp"}, {"hb.h", "harfbuzz"},
+        {"google/protobuf/", "protobuf"}, {"gmock/", "gtest"}, {"uv.h", "libuv"}, {"bzlib.h", "bzip2"}, {"toml++/", "tomlplusplus"},
+        {"libxml/", "libxml2"}, {"lauxlib.h", "lua"}, {"lualib.h", "lua"},
+    };
+    for (const auto& [begin, name] : kOthers)
+        if (begin.back() == '/' ? low.starts_with(begin) : low == begin) return std::string(name);
+    low = low.substr(0, low.find('/'));
+    for (const std::string_view end : {".hpp", ".hxx", ".hh", ".h"})
+        if (low.size() > end.size() && low.ends_with(end)) { low.resize(low.size() - end.size()); break; }
+    return goodName(low) ? low : std::string();
+}
+
 // ── subprojects/<name>.wrap ──
 struct Wrap {
     std::string version;                    // "2.4.1-4": the library's, and the list's own count

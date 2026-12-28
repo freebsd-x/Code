@@ -652,8 +652,19 @@ private:
         if (top_) (void)readText(top_.get(), "meson.build", text);
         return text;
     }
-    void showLibraries() {
+    // What the build stopped for want of, if it isn't a file of the project's own.
+    [[nodiscard]] std::optional<Missing> missing() const {
+        for (const Problem& p : problems_) {
+            const auto m = missingIn(p);
+            if (!m || lib::likelyName(m->name).empty()) continue;
+            const auto own = [&](const std::string& f) { return f == m->name || f.ends_with("/" + m->name); };
+            if (!m->header || std::none_of(files_.begin(), files_.end(), own)) return m;
+        }
+        return std::nullopt;
+    }
+    void showLibraries(const std::string& wanted = "") {
         if (!top_) return;
+        lib_wanted_ = wanted;
         ifTrusted("Libraries are fetched by Meson, and a library's own build runs with your app's. Reading and editing its files doesn't need this.", [this] {
             lib_field_ = nullptr;
             setState([this] { libraries_ = true, listing_ = quick_ = false; });
@@ -1191,6 +1202,7 @@ std::shared_ptr<Widget> Window::buildPanel() {
             .gap(6).grow().cross(CrossAxisAlignment::Center);
     };
     std::shared_ptr<Widget> shows = output_scroll_;
+    const auto lacks = missing();
     if (panel_shows_ == 1) {
         auto list = std::make_shared<ListViewWidget>();
         std::vector<ListRow> rows;
@@ -1209,6 +1221,10 @@ std::shared_ptr<Widget> Window::buildPanel() {
     auto all = Column{
         Row{ of(which), command("build", commands_.build, "Build"), command("run", commands_.run, "Run"),
              Button("×", [this] { setState([this] { panel_ = false; }); }).padding(6).label(tr("Close")) }.gap(10).padding(6).cross(CrossAxisAlignment::Center),
+        lacks ? Child(Row{ Text(trf("{0} isn't here. Is it from a library?", {lacks->name})).grow(),
+                           Button(tr("Find the Library"), [this, name = lib::likelyName(lacks->name)] { showLibraries(name); }).padding(6) }
+                          .gap(10).padding(6).cross(CrossAxisAlignment::Center))
+              : Child(nullptr),
         shows,
     };
     all->setBackgroundColor(ThemeRole::Surface);
