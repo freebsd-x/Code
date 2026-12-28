@@ -545,7 +545,7 @@ private:
         setState([&] {
             problems_ = std::move(problems);
             failed_ = how != 0;
-            doing_ = how == 0 ? tr("Done") : how < 0 ? tr("Stopped") : count.errors > 0 ? trf("Failed: {0} errors", {std::to_string(count.errors)}) : trf("Failed ({0})", {std::to_string(how)});
+            doing_ = how == 0 ? tr("Done") : how < 0 ? tr("Stopped") : count.errors == 1 ? tr("Failed: 1 error") : count.errors > 0 ? trf("Failed: {0} errors", {std::to_string(count.errors)}) : trf("Failed ({0})", {std::to_string(how)});
             if (!problems_.empty() && how > 0) panel_shows_ = 1;
             if (top_) tree_.read(top_.get());
         });
