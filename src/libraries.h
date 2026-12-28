@@ -366,7 +366,29 @@ struct Had {
     return std::string(now.substr(from, to == std::string_view::npos ? to : to - from));
 }
 
+// `meson wrap status`: " fmt not up to date. Have 9.1.0 2, but 12.0.0 1 is available." The names
+// that have a newer one, and which: {"fmt", "12.0.0-1"}.
+[[nodiscard]] inline std::vector<std::pair<std::string, std::string>> newerIn(std::string_view output) {
+    std::vector<std::pair<std::string, std::string>> out;
+    eachLine(output, [&](std::string_view raw) {
+        const auto line = trimmed(raw);
+        constexpr std::string_view kOld = " not up to date. Have ", kBut = ", but ", kEnd = " is available.";
+        const size_t old = line.find(kOld), but = line.find(kBut);
+        if (old == std::string_view::npos || but == std::string_view::npos || but < old || !line.ends_with(kEnd)) return;
+        const size_t from = but + kBut.size(), to = line.size() - kEnd.size();
+        if (to <= from || !goodName(line.substr(0, old))) return;
+        std::string version(line.substr(from, to - from));
+        if (const size_t space = version.rfind(' '); space != std::string::npos) version[space] = '-';
+        if (goodName(version)) out.emplace_back(line.substr(0, old), std::move(version));
+    });
+    return out;
+}
+
 // What's run in the project's folder, by meson: nothing of the library's own runs in these.
+[[nodiscard]] inline std::string statusCommand() { return "meson wrap status"; }
+[[nodiscard]] inline std::string updateCommand(const std::string& name) {
+    return goodName(name) ? "meson wrap update " + name + " && meson subprojects download " + name : std::string();
+}
 [[nodiscard]] inline std::string listCommand() { return "meson wrap list"; }
 [[nodiscard]] inline std::string getCommand(const std::string& name) {
     return goodName(name) ? "mkdir -p subprojects && meson wrap install " + name + " && meson subprojects download " + name : std::string();

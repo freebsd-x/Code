@@ -648,6 +648,18 @@ TEST(Libraries, TheListsNamesAndNothingElse) {
               lib::namesIn("box2d\n  nlohmann_json\nWARNING: old list\nlibpng\n; rm -rf /\n'quoted'\n-o\n../up\n"));
 }
 
+TEST(Libraries, TheNewerOnes) {
+    using All = std::vector<std::pair<std::string, std::string>>;
+    EXPECT_EQ(lib::newerIn("Subproject status\n mine not available in wrapdb.\n fmt not up to date. Have 9.1.0 2, but 12.0.0 1 is available.\n"
+                           " box2d up to date. Branch 2.4.1, revision 4.\n zlib not up to date. Have 1.2 1, but 1.3.1 2 is available.\n"),
+              (All{{"fmt", "12.0.0-1"}, {"zlib", "1.3.1-2"}}));
+    for (const char* bad : {"", " not up to date. Have 1 1, but 2 1 is available.", " a;b not up to date. Have 1 1, but 2 1 is available.",
+                            " fmt not up to date. Have 1 1, but  is available.", " fmt not up to date. Have 1 1, but 2;x 1 is available.", ", but fmt not up to date. Have  is available."})
+        EXPECT_TRUE(lib::newerIn(bad).empty()) << bad;
+    EXPECT_EQ(lib::updateCommand("fmt"), "meson wrap update fmt && meson subprojects download fmt");
+    EXPECT_EQ(lib::updateCommand("a b"), "");
+}
+
 TEST(Libraries, AWrapSaysItsVersionFolderAndNames) {
     const auto w = lib::readWrap("box2d", "[wrap-file]\ndirectory = box2d-2.4.1\nsource_hash = d6b4\nwrapdb_version = 2.4.1-4\n\n[provide]\nbox2d = box2d_dep\n");
     ASSERT_TRUE(w);

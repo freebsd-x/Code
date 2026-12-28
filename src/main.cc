@@ -203,6 +203,7 @@ private:
     bool libraries_ = false;
     Runner lib_;
     std::string lib_said_, lib_doing_, lib_wanted_;
+    std::vector<std::pair<std::string, std::string>> newer_;    // the libraries that have a newer version, and which
     std::function<void(const std::string&)> lib_done_;
     std::vector<std::string> lib_names_;              // Meson's public list
     std::vector<lib::Had> had_;
@@ -293,7 +294,7 @@ private:
             docs_.clear(), active_ = 0, in_field_ = nullptr, tree_.clear(), files_.clear(), hits_.clear(), searched_ = false;
             quick_ = false, naming_ = Naming::None, panel_ = false, problems_.clear(), doing_.clear(), failed_ = false;
             top_ = UniqueFd(), folder_.clear(), listing_ = libraries_ = false;
-            had_.clear(), chosen_.clear(), lib_doing_.clear();
+            had_.clear(), newer_.clear(), chosen_.clear(), lib_doing_.clear();
             changes_.reset(), git_asked_ = committing_ = false, left_out_.clear(), message_.clear(), message_field_ = nullptr;
         });
         (void)editor_->swapSession({});
@@ -673,7 +674,47 @@ private:
                 auto names = endedWith(said) == 0 ? lib::namesIn(plain(said)) : std::vector<std::string>();
                 if (names.empty()) say(tr("Couldn't get the list. Is the computer online, and is Meson installed?"), true);
                 setState([&] { lib_names_ = std::move(names); });
+                lookForNewer();
             });
+            else lookForNewer();
+        });
+    }
+    // Which of the project's libraries have a newer version. (Offline there's no answer, and nothing is said.)
+    void lookForNewer() {
+        if (std::none_of(had_.begin(), had_.end(), [](const lib::Had& h) { return h.here; })) return;
+        askMeson(lib::statusCommand(), tr("Looking for newer versions…"), [this](const std::string& said) {
+            setState([&] { newer_ = lib::newerIn(plain(said)); });
+        });
+    }
+    [[nodiscard]] std::string newerThan(const lib::Had& had) const {
+        for (const auto& [name, version] : newer_)
+            if (name == had.name && had.here && version != had.wrap.version) return version;
+        return {};
+    }
+    // The new one's source beside the old one's, which goes when the new one is there; else all's as it was.
+    void updateLibrary(const lib::Had& had) {
+        const std::string wrap = "subprojects/" + had.name + ".wrap", old = "subprojects/" + had.wrap.folder;
+        std::string was;
+        if (!top_ || lib_.running() || !readText(top_.get(), wrap, was)) return;
+        const std::vector<Item> before = itemsIn(top_.get(), "subprojects");
+        askMeson(lib::updateCommand(had.name), trf("Getting {0}…", {had.name}), [this, had, wrap, old, was, before](const std::string& said) {
+            const std::string meson = mesonBuild();
+            const auto now = top_ ? lib::readHad(top_.get(), had.name, meson, programIn(meson)) : std::nullopt;
+            const bool moved = now && now->wrap.folder != had.wrap.folder;
+            if (endedWith(said) != 0 || !now || !now->here) {
+                // (What came of the new one, an empty folder too; not one that was there before.)
+                if (moved && std::none_of(before.begin(), before.end(), [&](const Item& i) { return i.name == now->wrap.folder; }))
+                    (void)removeAll(top_.get(), "subprojects/" + now->wrap.folder);
+                if (top_) (void)saveText(top_.get(), wrap, was);
+                output_->setText(plain(said));
+                lookAtLibraries();
+                return say(trf("Couldn't get {0}.", {had.name}), true);
+            }
+            const bool shared = std::any_of(had_.begin(), had_.end(), [&](const lib::Had& h) { return h.name != had.name && h.wrap.folder == had.wrap.folder; });
+            if (moved && !shared) (void)removeAll(top_.get(), old);
+            lookAtLibraries(), listFiles(), lookAtGit();
+            if (now->licence.name != had.licence.name) say(trf("{0} is updated. Its licence is another one now: {1}", {had.name, now->licence.name.empty() ? tr("not known") : now->licence.name}), true);
+            else say(trf("{0} is updated. Build the app to use it.", {had.name}));
         });
     }
     void lookAtLibraries() {
@@ -997,8 +1038,13 @@ std::shared_ptr<Widget> Window::librariesPage() {
         longText(tr("A library is added to this project only. It goes inside your app, so whoever installs the app needs nothing more.")),
         when(!had_.empty(), Text(tr("In this project"), TextRole::BodyStrong)),
         each(had_, [this, busy](const lib::Had& h) {
+            const std::string newer = newerThan(h);
             return Row{ Column{ Text(h.name, TextRole::Body),
-                                Text(h.wrap.version + (h.licence.name.empty() ? "" : "  ·  " + h.licence.name) + (h.used ? "" : "  ·  " + tr("not in the app")), TextRole::Caption) }.gap(2).grow(),
+                                Text(h.wrap.version + (h.licence.name.empty() ? "" : "  ·  " + h.licence.name) + (h.used ? "" : "  ·  " + tr("not in the app")) + (newer.empty() ? "" : "  ·  " + trf("newer: {0}", {newer})), TextRole::Caption) }.gap(2).grow(),
+                        when(!newer.empty(), Button(tr("Update"), [this, h, newer] {
+                            Dialog::show(trf("Update {0} to {1}?", {h.name, newer}), tr("If you changed files of the library itself, those changes are lost."),
+                                         {{tr("Cancel"), nullptr, true}, {tr("Update"), [this, h] { updateLibrary(h); }}});
+                        }).padding(6).enabled(!busy)),
                         when(!h.used, Button(tr("Look"), [this, h] { getLibrary(h.name); }).padding(6).enabled(!busy)),
                         Button(tr("Take Out"), [this, h] { takeOut(h); }).padding(6).enabled(!busy) }
                 .gap(8).cross(CrossAxisAlignment::Center).key(h.name);
