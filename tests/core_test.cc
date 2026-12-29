@@ -443,7 +443,7 @@ TEST(Examples, CopiedWholeNeverOverAnother) {
     (void)makeNew(sdk.top, "examples/todo/build", true);
     sdk.put("examples/todo/src/main.cc", "int main() {}\n"), sdk.put("examples/todo/build/x.o", "x"), sdk.put("examples/todo/bundle.sh", "#!/bin/sh\n");
     ASSERT_EQ(::fchmodat(sdk.top, "examples/todo/bundle.sh", 0555, 0), 0);
-    sdk.put("examples/list.txt", "# a note\nexamples/todo|To Do|A list\n../../etc|Bad|x\n/etc|Bad|x\nbroken\n");
+    sdk.put("examples/list.txt", "# a note\nexamples/todo|To Do|A list\n../../etc|Bad|x\n/etc|Bad|x\nbroken\ntemplate-3d|Not there|x\n");
     const auto list = examplesIn(sdk.top);
     ASSERT_EQ(list.size(), 1u);
     EXPECT_EQ(list[0].name, "To Do");

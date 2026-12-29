@@ -28,7 +28,9 @@ struct Example {
         const size_t a = line.find('|'), b = a == std::string::npos ? a : line.find('|', a + 1);
         if (line.empty() || line[0] == '#' || b == std::string::npos) continue;
         Example e{line.substr(0, a), line.substr(a + 1, b - a - 1), line.substr(b + 1)};
-        if (wrongName(nameOf(e.folder)).empty() && e.folder[0] != '/' && e.folder.find("..") == std::string::npos) out.push_back(std::move(e));
+        // (An SDK without the games' or the 3D library hasn't their starters.)
+        if (wrongName(nameOf(e.folder)).empty() && e.folder[0] != '/' && e.folder.find("..") == std::string::npos && !itemsIn(sdk, e.folder).empty())
+            out.push_back(std::move(e));
     }
     return out;
 }

@@ -238,6 +238,11 @@ private:
         for (const Example& e : examples_)
             if (e.folder == starter) return openExample(e, app_name_);
     }
+    // A button for a new app from that starter, if the SDK has it.
+    Child starter(const char* says, const char* folder) {
+        return when(std::ranges::any_of(examples_, [&](const Example& e) { return e.folder == folder; }),
+                    Button(tr(says), [this, folder] { newApp(folder); }).padding(8));
+    }
     void openExample(const Example& e, const std::string& name = "") {
         XBusClient* bus = XApplication::getBus();
         if (!bus) return;
@@ -959,6 +964,11 @@ std::shared_ptr<Widget> Window::firstPage() {
         app_field_->setOnChanged([this](const std::string& t) { app_name_ = t; });
         app_field_->setOnSubmit([this](const std::string&) { newApp("template"); });
     }
+    std::vector<std::vector<Example>> pairs;
+    for (const Example& e : examples_) {
+        if (pairs.empty() || pairs.back().size() == 2) pairs.emplace_back();
+        pairs.back().push_back(e);
+    }
     return Row{ Fill(), Column{
         Fill(),
         Text(tr("Code"), TextRole::LargeTitle),
@@ -966,13 +976,15 @@ std::shared_ptr<Widget> Window::firstPage() {
         Button(tr("Open Folder"), [this] { choose(); }).padding(12),
         when(!examples_.empty(), Column{
             Text(tr("Or make a new app"), TextRole::BodyStrong),
-            Row{ app_field_, Button(tr("New App"), [this] { newApp("template"); }).padding(8),
-                 Button(tr("New Drawing App"), [this] { newApp("template-canvas"); }).padding(8) }.gap(6).size(420, 0).cross(CrossAxisAlignment::Center),
+            Row{ app_field_, Button(tr("New App"), [this] { newApp("template"); }).padding(8) }.gap(6).size(420, 0).cross(CrossAxisAlignment::Center),
+            Row{ starter("New Drawing App", "template-canvas"), starter("New Game", "template-game"), starter("New 3D App", "template-3d") }.gap(6),
         }.gap(12).padding(12).cross(CrossAxisAlignment::Center)),
         when(!examples_.empty(), Text(tr("Or start from an example, a small app to change"), TextRole::BodyStrong)),
-        each(examples_, [this](const Example& e) {
-            return Button(Column{ Text(e.name, TextRole::BodyStrong), Text(tr(e.what), TextRole::Caption) }.gap(2).cross(CrossAxisAlignment::Center), [this, e] { openExample(e); })
-                .padding(10).size(420, 0).label(e.name).key(e.folder);
+        each(pairs, [this](const std::vector<Example>& two) {       // (two in a row: all in sight)
+            return Row{ each(two, [this](const Example& e) {
+                return Button(Column{ Text(e.name, TextRole::BodyStrong), Text(tr(e.what), TextRole::Caption) }.gap(2).cross(CrossAxisAlignment::Center), [this, e] { openExample(e); })
+                    .padding(10).size(330, 0).label(e.name).key(e.folder);
+            }) }.gap(8).key(two[0].folder);
         }),
         Fill(),
     }.gap(12).cross(CrossAxisAlignment::Center), Fill() }.grow();
