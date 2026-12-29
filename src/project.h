@@ -2,6 +2,8 @@
 // through the folder's descriptor (openat), as an app in the sandbox must.
 #pragma once
 
+#include "korean_text.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -88,6 +90,15 @@ inline void filesIn(int top, const std::string& under, std::vector<std::string>&
     return text.find('\0', 0) == std::string::npos || text.find('\0', 0) >= 4096;
 }
 
+// The same, one in the older Korean encoding as what it says; `korean`: it was.
+[[nodiscard]] inline bool readShown(int top, const std::string& path, std::string& text, bool* korean = nullptr) {
+    if (!readText(top, path, text)) return false;
+    auto said = koreantext::read(text);
+    if (korean) *korean = said.has_value();
+    if (said) text = std::move(*said);
+    return true;
+}
+
 struct Hit {
     std::string path;
     int line = 0, column = 0;      // from 1
@@ -132,7 +143,7 @@ inline void findIn(std::string_view text, const Wanted& wanted, const std::strin
     std::string text;
     for (const auto& path : files) {
         if (out.size() >= most || (stop && stop->load())) break;
-        if (readText(top, path, text)) findIn(text, wanted, path, out, most);
+        if (readShown(top, path, text)) findIn(text, wanted, path, out, most);
     }
     return out;
 }

@@ -65,6 +65,7 @@ struct Doc {
     std::string saved;                                // what's on the disk, as far as we know
     Stamp stamp;                                      // the file as it was then
     bool edited = false, dropped = false;             // (dropped: "Don't Save" while closing)
+    bool korean = false;                              // the file is in the older Korean encoding, and stays so
     syntax::Language language = syntax::Language::None;
     std::string step = "    ";                        // of indent, as the file has it
     [[nodiscard]] bool isCode() const { return language != syntax::Language::None && language != syntax::Language::Markdown; }
@@ -378,12 +379,13 @@ private:
             auto d = std::make_shared<Doc>();
             d->path = path;
             d->stamp = stampOf(top_.get(), path);
-            if (!readText(top_.get(), path, d->saved)) return say(trf("{0} can't be shown as text.", {nameOf(path)}), true);
+            if (!readShown(top_.get(), path, d->saved, &d->korean)) return say(trf("{0} can't be shown as text.", {nameOf(path)}), true);
             d->kept.edit.text = d->saved;
             // (The first file's field isn't in the window yet, to be told by select() below.)
             if (line > 0) d->kept.edit.anchor = d->kept.edit.cursor = placeOf(d->saved, line, column);
             d->language = syntax::languageOf(path, d->saved);
             d->step = indentStep(d->saved, path);
+            if (d->korean) say(trf("{0} is in the older Korean encoding (EUC-KR), and is saved in it", {nameOf(path)}));
             docs_.push_back(std::move(d));
         }
         show(at);
@@ -450,7 +452,18 @@ private:
         if (!top_) return say(tr("Open the folder again to save."), true);
         const auto write = [this, d, then] {
             const std::string text = textOf(d);
-            if (!saveText(top_.get(), d->path, text)) return say(trf("Couldn't save {0}: {1}", {nameOf(d->path), words(errno)}), true);
+            std::string bytes = text;
+            if (d->korean) {
+                auto same = koreantext::written(text);
+                if (!same) {
+                    Dialog::show(trf("{0} can't hold everything you typed", {nameOf(d->path)}),
+                                 tr("It's in the older Korean encoding (EUC-KR), which lacks some of these characters. Saved as UTF-8 it keeps them all, but older programs may not read it."),
+                                 {{tr("Cancel"), nullptr}, {tr("Save as UTF-8"), [this, d, then] { d->korean = false, save(d, then); }, true}});
+                    return;
+                }
+                bytes = std::move(*same);
+            }
+            if (!saveText(top_.get(), d->path, bytes)) return say(trf("Couldn't save {0}: {1}", {nameOf(d->path), words(errno)}), true);
             setState([&] { d->saved = text, d->edited = false, d->stamp = stampOf(top_.get(), d->path); });
             if (d->path == "meson.build") setState([this] { if (const Commands c = commandsFor(top_.get()); commands_.run.empty()) commands_.run = c.run; });
             say(trf("Saved {0}", {nameOf(d->path)}));
@@ -488,7 +501,8 @@ private:
         const auto wrote = std::chrono::seconds(stamp.seconds) + std::chrono::nanoseconds(stamp.part);
         if (std::chrono::abs(std::chrono::system_clock::now().time_since_epoch() - wrote) < std::chrono::milliseconds(300)) return false;
         std::string text;
-        if (!readText(top_.get(), d->path, text) || stampOf(top_.get(), d->path) != stamp) return false;   // (still being written: the next time)
+        bool korean = false;
+        if (!readShown(top_.get(), d->path, text, &korean) || stampOf(top_.get(), d->path) != stamp) return false;   // (still being written: the next time)
         if (text != d->saved) {
             const bool shows = d == in_field_;
             auto it = shows ? editor_->swapSession({}) : std::move(d->kept);
@@ -512,6 +526,7 @@ private:
             if (shows) markLines();
             say(trf("{0} was changed by another program", {nameOf(d->path)}));
         }
+        d->korean = korean;
         d->stamp = stamp;
         return true;
     }
@@ -703,7 +718,11 @@ private:
     void askBefore(const DocPtr& d) {
         if (!d || !changes_ || !top_ || d->before_of == changes_->head) return;
         d->before_of = changes_->head, d->before.reset();
-        askGit({git::shownCommand(d->path), [this, d](const std::string& said) { d->before = git::shownIn(said), markLines(); }});
+        askGit({git::shownCommand(d->path), [this, d](const std::string& said) {
+            d->before = git::shownIn(said);
+            if (d->before) if (auto text = koreantext::read(*d->before)) d->before = std::move(*text);
+            markLines();
+        }});
     }
     void markLines() {
         const DocPtr d = shown();
@@ -1497,6 +1516,7 @@ void Window::closing() {
 
 int main() {
     fbx::shared::Logger::init("code");
+    koreantext::prepare();
     auto window = std::make_shared<code::Window>();
     XApplication::setOnCloseRequest([window] { window->closing(); });
     return XApplication::Run(window, "/tmp/freebsdx.sock", false, false, [window](XBusClient&) {

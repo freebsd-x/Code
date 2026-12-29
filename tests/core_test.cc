@@ -314,6 +314,34 @@ TEST(Project, FoundInFiles) {
     EXPECT_FALSE(readText(f.fd, "../outside", text));
 }
 
+TEST(Project, FilesInTheOlderKoreanEncoding) {
+    koreantext::prepare();
+    char dir[] = "/tmp/code-test.XXXXXX";
+    ASSERT_NE(::mkdtemp(dir), nullptr);
+    const int top = ::open(dir, O_RDONLY | O_DIRECTORY);
+    const std::string was = "// \xB1\xE8\xB9\xCE\xBC\xF6\r\nint \xB0\xA1;\n";     // "김민수", "가"
+    ASSERT_TRUE(saveText(top, "old.c", was));
+    ASSERT_TRUE(saveText(top, "new.c", "// 김민수\n"));
+    ASSERT_TRUE(saveText(top, "west.c", "// Caf\xE9 noir\n"));
+    std::string text;
+    bool korean = false;
+    ASSERT_TRUE(readShown(top, "old.c", text, &korean));
+    EXPECT_TRUE(korean);
+    EXPECT_EQ(text, "// 김민수\r\nint 가;\n");
+    EXPECT_EQ(koreantext::written(text), was);
+    EXPECT_FALSE(koreantext::written(text + "🎂"));
+    for (const char* other : {"new.c", "west.c"}) {
+        std::string raw;
+        ASSERT_TRUE(readShown(top, other, text, &korean) && readText(top, other, raw));
+        EXPECT_FALSE(korean) << other;
+        EXPECT_EQ(text, raw) << other;
+    }
+    EXPECT_EQ(findInProject(top, {.text = "김민수"}).size(), 2u);
+    for (const char* n : {"old.c", "new.c", "west.c"}) EXPECT_TRUE(removeAll(top, n));
+    ::close(top);
+    ::rmdir(dir);
+}
+
 // ── The files: saved, made, renamed, removed ──
 
 namespace {
