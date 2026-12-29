@@ -461,6 +461,12 @@ TEST(Examples, CopiedWholeNeverOverAnother) {
     EXPECT_TRUE(examplesIn(-1).empty());
 }
 
+TEST(Commands, ATerminalIsTheShellInTheProjectsFolder) {
+    EXPECT_EQ(shellIn(""), "");
+    EXPECT_EQ(shellIn("Diary"), "cd 'Diary' && TERM=xterm-256color exec \"${SHELL:-/bin/sh}\"");
+    EXPECT_EQ(shellIn("it's; ls").substr(0, 16), "cd 'it'\\''s; ls'");
+}
+
 TEST(Examples, ANewAppHasItsOwnName) {
     const Disk sdk, mine;
     for (const char* f : {"template", "template/src", "template/Hello.xapp"}) (void)makeNew(sdk.top, f, true);

@@ -16,6 +16,8 @@ one. MIT, our own code.
   in each. Esc, or moving the caret, ends that.
 - **Git**, when it's installed: what's new, changed or gone since the last commit is marked
   beside the lines; Changes, at the side, lists the files, and commits those that are ticked.
+- **Terminal**: a shell of yours in the project's folder, below the text; Ctrl+` goes to it and
+  back. It's the Terminal's own view, and ends with the window or the project.
 - **Build, Run, Install**: in the panel below, where all of it is seen; a mistake is opened
   at its line by a click. The commands are guessed from the folder (meson, make, cargo, go,
   npm, Python) and can be typed.

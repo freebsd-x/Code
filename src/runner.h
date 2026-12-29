@@ -1,6 +1,6 @@
 // A command run in the project's folder, by the desktop's Terminal service: started, stopped,
 // and what it prints. One at a time. The desktop starts it only in the folder the user gave
-// Code, and ends it with Code's window.
+// Code, and ends it with Code's window. (An empty command: the person's own shell.)
 #pragma once
 
 #include <shared/protocol.h>
@@ -19,20 +19,21 @@ namespace code {
 
 class Runner {
 public:
+    std::function<void(uint32_t)> started;            // its session, before anything it printed
     std::function<void(std::string_view)> printed;   // as it comes
     std::function<void()> ended;                      // after the last of it
     std::function<void()> refused;                    // it wasn't started
 
     [[nodiscard]] bool running() const { return starting_ || session_ != 0; }
 
-    void start(fbx::xkit::XBusClient& bus, const std::string& command) {
+    void start(fbx::xkit::XBusClient& bus, const std::string& command, uint16_t cols = 240, uint16_t rows = 50) {
         namespace sh = fbx::shared;
         if (running()) return;
         starting_ = true, stop_ = false;
         sh::TerminalCreateRequest req{};
         std::strncpy(req.name_, "Code", sizeof(req.name_) - 1);
         std::strncpy(req.command_, command.c_str(), sizeof(req.command_) - 1);
-        req.cols_ = 240, req.rows_ = 50;             // (wide: programs that fit their lines to it cut none)
+        req.cols_ = cols, req.rows_ = rows;          // (wide: programs that fit their lines to it cut none)
         bus.Call("com.freebsdx.Terminal", static_cast<uint32_t>(sh::TerminalOpcode::CreateSession), bytes(req),
                  [this, &bus](const sh::XBusMessage& m) {
                      sh::TerminalSessionReady r{};
@@ -44,6 +45,7 @@ public:
                          return;
                      }
                      session_ = r.id_;
+                     if (started) started(session_);
                      // What it printed, and that it ended, may have come before this answer did.
                      const auto early = std::move(early_);
                      early_.clear();

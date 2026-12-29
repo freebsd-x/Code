@@ -93,4 +93,13 @@ struct Commands {
     return i < output.size() && output[i] == ']' ? n : -1;
 }
 
+// The command for a terminal in the project, a folder in the one that was given: the person's
+// own shell there. Empty: the desktop starts it, in the folder that was given.
+[[nodiscard]] inline std::string shellIn(const std::string& under) {
+    if (under.empty()) return {};
+    std::string quoted = "'";
+    for (const char c : under) quoted += c == '\'' ? std::string("'\\''") : std::string(1, c);
+    return "cd " + quoted + "' && TERM=xterm-256color exec \"${SHELL:-/bin/sh}\"";
+}
+
 }  // namespace code

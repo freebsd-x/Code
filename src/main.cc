@@ -20,6 +20,7 @@
 #include "project.h"
 #include "quick_open.h"
 #include "runner.h"
+#include "terminal_view.h"        // (the Terminal's)
 #include "tree.h"
 #include "shared/icons.h"
 
@@ -49,6 +50,7 @@
 
 using namespace fbx::xkit;
 using namespace fbx::xkit::ui;
+using fbx::termview::TerminalWidget;
 using fbx::shared::InputEventType;
 using fbx::shared::InputMessage;
 using fbx::xserver::UniqueFd;
@@ -115,6 +117,22 @@ public:
 
         runner_.printed = [this](std::string_view text) { heard(text); };
         runner_.ended = [this] { finished(); };
+        shell_.started = [this](uint32_t session) {
+            setState([&] {
+                term_ = std::make_shared<TerminalWidget>(session);
+                term_->setFlexGrow(1);
+                term_->setAccessibilityLabel(tr("Terminal"));
+                term_->takesKeyboard = [](TerminalWidget&) { return true; };
+            });
+        };
+        shell_.printed = [this](std::string_view text) {
+            if (term_) term_->appendOutput(reinterpret_cast<const uint8_t*>(text.data()), text.size());
+        };
+        shell_.ended = [this] { leaveShell(); };
+        shell_.refused = [this] {
+            leaveShell();
+            say(tr("The desktop didn't start it. Open the folder again."), true);
+        };
         runner_.refused = [this] { say(tr("The desktop didn't start it. Open the folder again."), true); };
         git_.printed = [this](std::string_view text) { git_said_ += text; };
         git_.ended = git_.refused = [this] { gitEnded(); };
@@ -132,7 +150,7 @@ public:
         if (!bus) return;
         bus->OnBroadcast([this](const fbx::shared::XBusMessage& m) {
             if (MediaFolder::isRevoked(m)) return takenBack();
-            runner_.heard(m), git_.heard(m), lib_.heard(m);
+            runner_.heard(m), git_.heard(m), lib_.heard(m), shell_.heard(m);
         });
         // The SDK's examples: their folder is opened now, before the sandbox; read, and no more.
         const char* sdk = std::getenv("FBX_SDK_DIR");
@@ -174,7 +192,8 @@ private:
     enum class Naming { None, File, Folder, Rename } naming_ = Naming::None;
     std::string naming_in_, new_name_;                // the folder it goes in (Rename: what's renamed)
     bool panel_ = false;                              // the build's panel below
-    int panel_shows_ = 0;                             // 0 the output, 1 the problems
+    int panel_shows_ = 0;                             // 0 the output, 1 the problems, 2 a terminal
+    std::shared_ptr<TerminalWidget> term_;            // its view, while its shell runs
     Commands commands_;
     bool installing_ = false;
     std::string app_name_;                            // of the new app
@@ -214,7 +233,7 @@ private:
     std::shared_ptr<MultilineTextInputWidget> editor_, output_;
     std::shared_ptr<ScrollViewWidget> editor_scroll_, output_scroll_;
     std::shared_ptr<TextInputWidget> quick_field_, name_field_, find_field_, app_field_, message_field_;
-    Runner runner_;
+    Runner runner_, shell_;
     std::thread looking_;
     std::atomic<bool> stop_looking_{false};
 
@@ -295,7 +314,7 @@ private:
         endLooking();
         git_jobs_.clear(), git_job_.reset();
         lib_done_ = nullptr;
-        if (XBusClient* bus = XApplication::getBus()) git_.stop(*bus), lib_.stop(*bus);
+        if (XBusClient* bus = XApplication::getBus()) git_.stop(*bus), lib_.stop(*bus), shell_.stop(*bus);
         setState([this] {
             docs_.clear(), active_ = 0, in_field_ = nullptr, tree_.clear(), files_.clear(), hits_.clear(), searched_ = false;
             quick_ = false, naming_ = Naming::None, panel_ = false, problems_.clear(), doing_.clear(), failed_ = false;
@@ -524,6 +543,35 @@ private:
             runner_.start(*bus, whole);
         };
         ifTrusted("Building and running it starts programs from this folder, which can do whatever you can. Reading and editing its files doesn't need this.", go);
+    }
+    // ── The terminal below: the person's own shell, in the project's folder ──
+    void showPanel(int which) {
+        XBusClient* bus = XApplication::getBus();
+        setState([&] { panel_ = true, panel_shows_ = which; });
+        if (which == 2 && bus && top_ && !shell_.running()) shell_.start(*bus, shellIn(under_), 80, 24);   // (as large as its view begins)
+    }
+    // It ended, or didn't start: the panel shows the output again, or goes.
+    void leaveShell() {
+        setState([this] {
+            term_ = nullptr;
+            if (panel_shows_ == 2) panel_shows_ = 0, panel_ = !output_->text().empty();
+        });
+        if (!docs_.empty()) toText();
+    }
+    [[nodiscard]] bool inShell() const {
+        const auto at = XApplication::getFocusedElement();
+        return term_ && at && at->sourceWidget() == term_;
+    }
+    // Ctrl+`: to the terminal; from there, back to the text.
+    void toggleShell() {
+        if (!top_) return;
+        if (inShell()) {
+            setState([this] { panel_ = false; });
+            if (!docs_.empty()) toText();
+            return;
+        }
+        showPanel(2);
+        if (term_) XApplication::post([this] { if (term_) (void)XApplication::focusWidget(term_); });
     }
     // A build runs what the project's authors wrote, and Git what the folder's settings name:
     // asked once for each folder.
@@ -940,6 +988,7 @@ std::shared_ptr<Widget> Window::bar() {
         Button(tr("Go to File"), [this] { showQuick(); }).padding(8).enabled(static_cast<bool>(top_)),
         when(top_ && stampOf(top_.get(), "meson.build").size >= 0,
              Button(tr("Libraries"), [this] { libraries_ ? setState([this] { libraries_ = false; }) : showLibraries(); }).padding(8)),
+        Button(tr("Terminal"), [this] { panel_ && panel_shows_ == 2 ? setState([this] { panel_ = false; }) : showPanel(2); }).padding(8).enabled(static_cast<bool>(top_)),
         Button(tr("Save"), [this] { save(shown()); }).padding(8).enabled(d && d->edited),
         Fill(),
         Text(doing_).with([this](TextWidget& t) { t.setColor(failed_ ? ThemeRole::Danger : ThemeRole::TextSecondary); }),
@@ -1253,8 +1302,8 @@ std::shared_ptr<Widget> Window::quickList() {
 }
 
 std::shared_ptr<Widget> Window::buildPanel() {
-    auto which = std::make_shared<SegmentedControlWidget>(std::vector<std::string>{tr("Output"), trf("Problems ({0})", {std::to_string(problems_.size())})}, panel_shows_,
-                                                          [this](int i) { setState([&] { panel_shows_ = i; }); }, 120.0f);
+    auto which = std::make_shared<SegmentedControlWidget>(std::vector<std::string>{tr("Output"), trf("Problems ({0})", {std::to_string(problems_.size())}), tr("Terminal")}, panel_shows_,
+                                                          [this](int i) { showPanel(i); }, 120.0f);
     const auto command = [this](const char* name, std::string& text, const char* label) {
         return Row{ Text(tr(label), TextRole::Caption),
                     Field(text, [this, name, &text](const std::string& t) { text = t, AppSettings::save(name + ("." + folderId()), t); }).padding(6).grow().label(tr(label)).key(name) }
@@ -1276,6 +1325,8 @@ std::shared_ptr<Widget> Window::buildPanel() {
         list->setAccessibilityLabel(tr("The build's problems"));
         list->setOnOpen([this](size_t i) { if (i < problems_.size()) openProblem(Problem(problems_[i])); });
         shows = Scroll(list).grow().key("problems");
+    } else if (panel_shows_ == 2) {
+        shows = term_ ? std::shared_ptr<Widget>(term_) : std::shared_ptr<Widget>(Row{ Fill() }.grow());
     }
     auto all = Column{
         Row{ of(which), command("build", commands_.build, "Build"), command("run", commands_.run, "Run"),
@@ -1287,7 +1338,7 @@ std::shared_ptr<Widget> Window::buildPanel() {
         shows,
     };
     all->setBackgroundColor(ThemeRole::Surface);
-    all->setFixedSize(0, 230);
+    all->setFixedSize(0, panel_shows_ == 2 ? 300 : 230);
     return all;
 }
 
@@ -1338,6 +1389,8 @@ std::shared_ptr<Widget> Window::build() {
 bool Window::key(const InputMessage& e) {
     if (e.type_ != InputEventType::KeyPress || e.value_b_ == 0 || Dialog::isOpen()) return false;
     const bool ctrl = e.modifiers_ & 2, shift = e.modifiers_ & 1, alt = e.modifiers_ & 4;
+    if (ctrl && !shift && !alt && e.value_a_ == 41) { toggleShell(); return true; }   // Ctrl+`
+    if (inShell()) return false;                                                  // (all others are the shell's)
     const DocPtr d = shown();
     const auto edit = [&](const Changed& c) { put(c); return true; };
     const auto caret = editor_->caret();
