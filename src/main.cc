@@ -86,6 +86,7 @@ public:
         editor_->setTabText("    ");
         editor_->setAutoIndent(true);
         editor_->setLineNumbers(true);
+        editor_->setFolding(true);
         editor_->setWrap(false);
         editor_->setAccessibilityLabel(tr("The file's text"));
         editor_->setOnCaret([this](MultilineTextInputWidget::Caret) {

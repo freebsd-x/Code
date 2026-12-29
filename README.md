@@ -10,7 +10,8 @@ one. MIT, our own code.
   Find in every file.
 - **Typing**: brackets and quotes in pairs, the partner of the one at the caret marked,
   indents by the file's own step. Alt+Up and Down move lines, with Shift copy them;
-  Ctrl+Shift+K deletes them; Ctrl+/ makes them comments. Ctrl+D selects the word at the
+  Ctrl+Shift+K deletes them; Ctrl+/ makes them comments.
+  The arrow beside a line folds its block away, as Ctrl+Shift+[ does; Ctrl+Shift+] opens it. Ctrl+D selects the word at the
   caret, and with each press its next place too, Ctrl+Shift+L all of them: what's typed goes
   in each. Esc, or moving the caret, ends that.
 - **Git**, when it's installed: what's new, changed or gone since the last commit is marked
