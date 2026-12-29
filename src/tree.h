@@ -14,6 +14,7 @@ struct Entry {
     std::string path;        // from the project's top
     bool folder = false, open = false;
     int depth = 0;
+    bool operator==(const Entry&) const = default;
 };
 
 class Tree {

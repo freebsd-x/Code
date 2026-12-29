@@ -38,6 +38,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <deque>
 #include <functional>
@@ -146,6 +147,7 @@ public:
 
     // Once the window is there.
     void start() {
+        XApplication::setOnFrame([this] { keepUp(); });
         XBusClient* bus = XApplication::getBus();
         if (!bus) return;
         bus->OnBroadcast([this](const fbx::shared::XBusMessage& m) {
@@ -235,6 +237,7 @@ private:
     std::shared_ptr<TextInputWidget> quick_field_, name_field_, find_field_, app_field_, message_field_;
     Runner runner_, shell_;
     std::thread looking_;
+    std::chrono::steady_clock::time_point kept_up_{};
     std::atomic<bool> stop_looking_{false};
 
     [[nodiscard]] DocPtr shown() const { return active_ < docs_.size() ? docs_[active_] : nullptr; }
@@ -461,6 +464,56 @@ private:
     void saveAll() {
         for (const auto& d : docs_)
             if (d->edited) save(d);
+    }
+
+    // What other programs did to the project meanwhile (git, a tool in the terminal): a file
+    // that's open and not edited here shows what's in it now, and new ones are in the list.
+    // An edited one stays the person's: saving it asks.
+    void keepUp() {
+        const auto now = std::chrono::steady_clock::now();
+        if (!top_ || now - kept_up_ < std::chrono::milliseconds(1500)) return;
+        kept_up_ = now;
+        if (naming_ != Naming::None || XApplication::getPointerCapture()) return;
+        bool changed = false;
+        for (const DocPtr& d : docs_) changed = readAgain(d) || changed;
+        Tree tree = tree_;
+        tree.read(top_.get());
+        if (tree.rows() != tree_.rows()) setState([&] { tree_ = std::move(tree); }), changed = true;
+        if (changed) lookAtGit();
+    }
+    bool readAgain(const DocPtr& d) {
+        const Stamp stamp = stampOf(top_.get(), d->path);
+        if (d->edited || stamp == d->stamp || stamp.size < 0) return false;
+        // (Many empty a file, then write it: once it's been left alone for a moment.)
+        const auto wrote = std::chrono::seconds(stamp.seconds) + std::chrono::nanoseconds(stamp.part);
+        if (std::chrono::abs(std::chrono::system_clock::now().time_since_epoch() - wrote) < std::chrono::milliseconds(300)) return false;
+        std::string text;
+        if (!readText(top_.get(), d->path, text) || stampOf(top_.get(), d->path) != stamp) return false;   // (still being written: the next time)
+        if (text != d->saved) {
+            const bool shows = d == in_field_;
+            auto it = shows ? editor_->swapSession({}) : std::move(d->kept);
+            if (it.edit.text == d->saved) {                   // (else half a syllable was being typed: an edit)
+                const std::string was = std::exchange(it.edit.text, text);
+                const auto same = [&](size_t at) {            // the same line and column
+                    at = std::min(at, was.size());
+                    const size_t start = at ? was.rfind('\n', at - 1) + 1 : 0;   // (none: npos + 1)
+                    const auto line = std::count(was.begin(), was.begin() + static_cast<std::ptrdiff_t>(start), '\n');
+                    return placeOf(text, static_cast<int>(line) + 1, static_cast<int>(at - start) + 1);
+                };
+                it.edit.cursor = same(it.edit.cursor), it.edit.anchor = same(it.edit.anchor);
+                d->saved = text;
+            } else {
+                d->edited = true;
+            }
+            if (shows) (void)editor_->swapSession(std::move(it));
+            else d->kept = std::move(it);
+            if (d->edited) return false;
+            setState([this] { others_.clear(), markPlaces(); });
+            if (shows) markLines();
+            say(trf("{0} was changed by another program", {nameOf(d->path)}));
+        }
+        d->stamp = stamp;
+        return true;
     }
 
     // ── New, rename, delete ──
