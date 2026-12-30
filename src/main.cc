@@ -172,9 +172,10 @@ public:
     }
 
     bool key(const InputMessage& e);
-    void closing();
+    void closeAsked();
 
 private:
+    void closing();
     // ── The state ──
     UniqueFd top_;                                    // the project's folder
     std::string folder_;                              // its path, to show
@@ -556,12 +557,13 @@ private:
             if (what == Naming::Rename) {
                 tree_.renamed(naming_in_, path);
                 for (const auto& d : docs_)
-                    if (d->path == naming_in_ || d->path.starts_with(naming_in_ + "/")) d->path = path + d->path.substr(naming_in_.size()), d->before_of.clear(), d->before.reset();
+                    if (d->path == naming_in_ || d->path.starts_with(naming_in_ + "/")) d->path = path + d->path.substr(naming_in_.size()), d->before_of.clear(), d->before.reset(), d->language = syntax::languageOf(d->path, textOf(d));
             }
             naming_ = Naming::None, note_.clear();
             tree_.read(top_.get());
         });
         listFiles(), lookAtGit(), markLines();
+        if (what == Naming::Rename) colour();                 // (its name says which language it is)
         if (what == Naming::File) open(path);
     }
     void remove(const Entry& row) {
@@ -570,7 +572,7 @@ private:
                          if (!top_) return;
                          if (!removeAll(top_.get(), row.path)) say(trf("Couldn't delete {0}: {1}", {nameOf(row.path), words(errno)}), true);
                          for (size_t i = docs_.size(); i-- > 0;)
-                             if (docs_[i]->path == row.path || docs_[i]->path.starts_with(row.path + "/")) docs_[i]->edited = false, close(i);
+                             if ((docs_[i]->path == row.path || docs_[i]->path.starts_with(row.path + "/")) && stampOf(top_.get(), docs_[i]->path).size < 0) docs_[i]->edited = false, close(i);   // (one that couldn't be deleted stays)
                          setState([this] { tree_.read(top_.get()); });
                          listFiles(), lookAtGit();
                      }}});
@@ -1506,7 +1508,13 @@ bool Window::key(const InputMessage& e) {
     }
 }
 
-// The window's close button: each file with changes is asked about, one after another.
+// The window's close button. "Don't Save" said the last time, and then Cancel, isn't an answer
+// now: the file may have been written in since.
+void Window::closeAsked() {
+    for (const auto& d : docs_) d->dropped = false;
+    closing();
+}
+// Each file with changes is asked about, one after another.
 void Window::closing() {
     for (const auto& d : docs_) {
         if (!d->edited || d->dropped) continue;
@@ -1523,7 +1531,7 @@ int main() {
     fbx::shared::Logger::init("code");
     koreantext::prepare();
     auto window = std::make_shared<code::Window>();
-    XApplication::setOnCloseRequest([window] { window->closing(); });
+    XApplication::setOnCloseRequest([window] { window->closeAsked(); });
     return XApplication::Run(window, "/tmp/freebsdx.sock", false, false, [window](XBusClient&) {
         XApplication::setTitle(tr("Code"));
         XApplication::setOnShortcut([window](const InputMessage& e) { return window->key(e); });
