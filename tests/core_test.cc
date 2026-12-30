@@ -20,6 +20,15 @@ using namespace code;
 
 // ── Opening by name ──
 
+TEST(Cursors, BackspaceTakesWhatTheEditorCallsALetter) {
+    const std::string t = "xab xab";
+    const auto two = [](std::string_view, size_t at) { return at - 2; };       // (as an emoji of two parts)
+    const code::TypedAll a = code::typedAll(t, {{3, 3}, {7, 7}}, U'\b', two);
+    EXPECT_EQ(t.substr(0, a.begin) + a.put + t.substr(a.end), "x x");
+    EXPECT_EQ(a.spans.at(0).caret, 1u);
+    EXPECT_EQ(a.spans.at(1).caret, 3u);
+}
+
 TEST(FindIn, AnyLettersCaseAndWholeKoreanWords) {
     using code::Wanted;
     const auto places = [](std::string_view text, Wanted w) {

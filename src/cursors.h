@@ -52,12 +52,18 @@ struct Span {
 
 // One letter typed at every cursor ('\n' Return, with the line's indent; '\b' Backspace):
 // [begin, end) becomes `put`, and `spans` are where the cursors are then, in the order they had.
+// `before`: where the letter that ends at a place begins (the editor's own rule: a family of four
+// is one letter).
 struct TypedAll {
     size_t begin = 0, end = 0;
     std::string put;
     std::vector<Span> spans;
 };
-[[nodiscard]] inline TypedAll typedAll(std::string_view t, const std::vector<Span>& spans, char32_t c) {
+[[nodiscard]] inline size_t oneBefore(std::string_view t, size_t at) {
+    do --at; while (at > 0 && (static_cast<unsigned char>(t[at]) & 0xC0) == 0x80);
+    return at;
+}
+[[nodiscard]] inline TypedAll typedAll(std::string_view t, const std::vector<Span>& spans, char32_t c, size_t (*before)(std::string_view, size_t) = oneBefore) {
     std::vector<size_t> order(spans.size());
     for (size_t i = 0; i < order.size(); ++i) order[i] = i;
     std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return spans[a].from() < spans[b].from(); });
@@ -73,8 +79,7 @@ struct TypedAll {
     for (const size_t i : order) {
         size_t from = std::min(spans[i].from(), t.size());
         const size_t to = std::min(spans[i].to(), t.size());
-        if (c == U'\b' && from == to && from > 0)
-            do --from; while (from > 0 && (static_cast<unsigned char>(t[from]) & 0xC0) == 0x80);
+        if (c == U'\b' && from == to && from > 0) from = std::min(before(t, from), from);
         if (done == npos) out.begin = done = from;
         from = std::max(from, done);                  // (two of them beside each other)
         out.put += t.substr(done, from - done);

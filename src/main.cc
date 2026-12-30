@@ -982,7 +982,7 @@ private:
         setState([this] { markPlaces(); });
     }
     bool typingAtAll(char32_t c) {
-        TypedAll now = typedAll(editor_->text(), cursors(), c);
+        TypedAll now = typedAll(editor_->text(), cursors(), c, [](std::string_view t, size_t at) { return fbx::xkit::detail::charBefore(t, at); });
         at_all_ = true;
         if (now.begin != now.end || !now.put.empty()) editor_->replaceRange(now.begin, now.end, now.put);
         at_all_ = false;
