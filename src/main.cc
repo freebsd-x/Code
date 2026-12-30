@@ -681,9 +681,11 @@ private:
         if (std::exchange(installing_, false) && how == 0) say(tr("Installed. It's in the launcher when the desktop next starts."));
     }
     void openProblem(const Problem& p) {
-        // As the compiler printed it: from the build's folder, or from the top.
-        for (const char* from : {"build", ""})
-            if (const std::string path = placed(from, p.file); !path.empty() && stampOf(top_.get(), path).size >= 0) return open(path, p.line, p.column);
+        // As the compiler printed it: from the build's folder, or from the top; or its whole path.
+        const bool whole = !folder_.empty() && p.file.starts_with(folder_ + "/");
+        const std::string file = whole ? p.file.substr(folder_.size() + 1) : p.file;
+        for (const char* from : {whole ? "" : "build", ""})
+            if (const std::string path = placed(from, file); !path.empty() && stampOf(top_.get(), path).size >= 0) return open(path, p.line, p.column);
         say(trf("{0} isn't in this folder.", {p.file}), true);
     }
 
