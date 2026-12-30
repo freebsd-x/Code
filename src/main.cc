@@ -25,6 +25,7 @@
 #include "shared/icons.h"
 
 #include <xkit/app_settings.h>
+#include <xkit/line_ends.h>
 #include <xkit/application.h>
 #include <xkit/component.h>
 #include <xkit/dialog.h>
@@ -66,6 +67,7 @@ struct Doc {
     Stamp stamp;                                      // the file as it was then
     bool edited = false, dropped = false;             // (dropped: "Don't Save" while closing)
     bool korean = false;                              // the file is in the older Korean encoding, and stays so
+    bool dos = false;                                 // its lines end as Windows ends them, and stay so
     syntax::Language language = syntax::Language::None;
     std::string step = "    ";                        // of indent, as the file has it
     [[nodiscard]] bool isCode() const { return language != syntax::Language::None && language != syntax::Language::Markdown; }
@@ -380,6 +382,7 @@ private:
             d->path = path;
             d->stamp = stampOf(top_.get(), path);
             if (!readShown(top_.get(), path, d->saved, &d->korean)) return say(trf("{0} can't be shown as text.", {nameOf(path)}), true);
+            d->dos = takeDosEnds(d->saved);
             d->kept.edit.text = d->saved;
             // (The first file's field isn't in the window yet, to be told by select() below.)
             if (line > 0) d->kept.edit.anchor = d->kept.edit.cursor = placeOf(d->saved, line, column);
@@ -452,9 +455,9 @@ private:
         if (!top_) return say(tr("Open the folder again to save."), true);
         const auto write = [this, d, then] {
             const std::string text = textOf(d);
-            std::string bytes = text;
+            std::string bytes = d->dos ? withDosEnds(text) : text;
             if (d->korean) {
-                auto same = koreantext::written(text);
+                auto same = koreantext::written(bytes);
                 if (!same) {
                     Dialog::show(trf("{0} can't hold everything you typed", {nameOf(d->path)}),
                                  tr("It's in the older Korean encoding (EUC-KR), which lacks some of these characters. Saved as UTF-8 it keeps them all, but older programs may not read it."),
@@ -503,6 +506,7 @@ private:
         std::string text;
         bool korean = false;
         if (!readShown(top_.get(), d->path, text, &korean) || stampOf(top_.get(), d->path) != stamp) return false;   // (still being written: the next time)
+        const bool dos = takeDosEnds(text);
         if (text != d->saved) {
             const bool shows = d == in_field_;
             auto it = shows ? editor_->swapSession({}) : std::move(d->kept);
@@ -526,7 +530,7 @@ private:
             if (shows) markLines();
             say(trf("{0} was changed by another program", {nameOf(d->path)}));
         }
-        d->korean = korean;
+        d->korean = korean, d->dos = dos;
         d->stamp = stamp;
         return true;
     }
@@ -721,6 +725,7 @@ private:
         askGit({git::shownCommand(d->path), [this, d](const std::string& said) {
             d->before = git::shownIn(said);
             if (d->before) if (auto text = koreantext::read(*d->before)) d->before = std::move(*text);
+            if (d->before) (void)takeDosEnds(*d->before);
             markLines();
         }});
     }
