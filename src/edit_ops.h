@@ -27,11 +27,21 @@ inline constexpr size_t npos = std::string::npos;
 [[nodiscard]] inline std::string_view commentMark(std::string_view file_name) {
     const size_t dot = file_name.rfind('.');
     const std::string_view ext = dot == npos ? file_name.substr(file_name.rfind('/') == npos ? 0 : file_name.rfind('/') + 1) : file_name.substr(dot + 1);
-    for (const std::string_view e : {"c", "h", "cc", "cpp", "cxx", "hh", "hpp", "m", "mm", "js", "mjs", "ts", "rs", "go", "java", "css", "frag", "vert", "glsl"})
+    for (const std::string_view e : {"c", "h", "cc", "cpp", "cxx", "hh", "hpp", "m", "mm", "js", "mjs", "ts", "rs", "go", "java", "frag", "vert", "glsl"})
         if (ext == e) return "//";
     for (const std::string_view e : {"py", "sh", "zsh", "bash", "build", "toml", "yaml", "yml", "conf", "mk", "Makefile", "meson.build", "rb", "pl", "cmake"})
         if (ext == e) return "#";
     return "";
+}
+
+// The same for a file whose comments have an end too: what begins and what ends one. ("" and "": others.)
+struct CommentPair { std::string_view open, close; };
+[[nodiscard]] inline CommentPair commentPair(std::string_view file_name) {
+    const size_t dot = file_name.rfind('.');
+    const std::string_view ext = dot == npos ? std::string_view{} : file_name.substr(dot + 1);
+    if (ext == "css") return {"/*", "*/"};
+    for (const std::string_view e : {"html", "htm", "xml", "svg", "md"}) if (ext == e) return {"<!--", "-->"};
+    return {commentMark(file_name), ""};
 }
 
 // What Enter puts at the new line's start with the caret at `caret`: the line's own indent,
@@ -202,9 +212,9 @@ struct Changed {
     size_t from = 0, to = 0;
 };
 
-// The lines the selection touches get `mark` at their indent, or lose it if they all have it.
+// The lines the selection touches get `mark` at their indent (and `close` at their end), or lose it if they all have it.
 // Afterwards those lines are selected; a caret alone stays in its place in the text.
-[[nodiscard]] inline Changed toggleComment(std::string_view t, size_t from, size_t to, std::string_view mark) {
+[[nodiscard]] inline Changed toggleComment(std::string_view t, size_t from, size_t to, std::string_view mark, std::string_view close = {}) {
     if (mark.empty()) return {std::string(t), from, to};
     if (from > to) std::swap(from, to);
     const size_t first = lineStart(t, from);
@@ -221,7 +231,8 @@ struct Changed {
         if (text_at == end) continue;                  // an empty line doesn't count
         any = true;
         least = std::min(least, text_at - at);
-        if (t.substr(text_at, mark.size()) != mark) all = false;
+        const std::string_view line = t.substr(text_at, end - text_at);
+        if (!line.starts_with(mark) || !line.ends_with(close) || line.size() < mark.size() + close.size()) all = false;
     }
     if (!any) return {std::string(t), from, to};
     std::string out(t.substr(0, first));
@@ -235,13 +246,17 @@ struct Changed {
             size_t drop = mark.size();
             if (t.substr(text_at + drop, 1) == " ") ++drop;
             out += t.substr(at, text_at - at);
-            out += t.substr(text_at + drop, end - text_at - drop);
-            if (from >= text_at && from <= end) caret = std::max(text_at, from - std::min(drop, from - text_at)) + grown_before;
+            size_t stop = end - close.size();
+            if (!close.empty() && stop > text_at + drop && t[stop - 1] == ' ') --stop;
+            stop = std::max(stop, text_at + drop);
+            out += t.substr(text_at + drop, stop - text_at - drop);
+            if (from >= text_at && from <= end) caret = std::max(text_at, std::min(from, stop) - std::min(drop, std::min(from, stop) - text_at)) + grown_before;
         } else {
             out += t.substr(at, least);
             out += mark;
             out += ' ';
             out += t.substr(at + least, end - at - least);
+            if (!close.empty()) out += ' ', out += close;
             if (from >= at + least && from <= end) caret = from + mark.size() + 1 + grown_before;
         }
         if (from >= at && from <= end && (text_at == end || (all ? from < text_at : from < at + least))) caret = from + grown_before;

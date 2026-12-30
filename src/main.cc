@@ -1499,7 +1499,7 @@ bool Window::key(const InputMessage& e) {
             show((active_ + (back ? docs_.size() - 1 : 1)) % docs_.size());
             return true;
         }
-        case 53: if (!ctrl || !d) return false; return edit(toggleComment(editor_->text(), caret.anchor, caret.cursor, commentMark(d->path)));   // Ctrl+/
+        case 53: if (!ctrl || !d) return false; { const auto mark = commentPair(d->path); return edit(toggleComment(editor_->text(), caret.anchor, caret.cursor, mark.open, mark.close)); }   // Ctrl+/
         case 103: case 108: {                                                         // Alt+Up and Down, with Shift a copy
             if (!alt || !d) return false;
             const bool down = e.value_a_ == 108;

@@ -170,6 +170,22 @@ TEST(Edit, CommentMarks) {
     EXPECT_EQ(commentMark("meson.build"), "#");
     EXPECT_EQ(commentMark("Makefile"), "#");
     EXPECT_EQ(commentMark("notes.txt"), "");
+    EXPECT_EQ(commentPair("a.cc").open, "//");
+    EXPECT_EQ(commentPair("a.cc").close, "");
+    EXPECT_EQ(commentPair("page.css").open, "/*");
+    EXPECT_EQ(commentPair("page.html").close, "-->");
+}
+
+TEST(Edit, CommentsThatHaveAnEnd) {
+    const std::string t = "a {\n    color: red;\n\n    top: 0;\n}\n";
+    const auto on = toggleComment(t, 6, 30, "/*", "*/");
+    EXPECT_EQ(on.text, "a {\n    /* color: red; */\n\n    /* top: 0; */\n}\n");
+    EXPECT_EQ(toggleComment(on.text, on.from, on.to, "/*", "*/").text, t);
+    const auto caret = toggleComment("/* x */", 7, 7, "/*", "*/");     // the caret behind it stays behind the text
+    EXPECT_EQ(caret.text, "x");
+    EXPECT_EQ(caret.from, 1u);
+    EXPECT_EQ(toggleComment("/**/", 4, 4, "/*", "*/").text, "");
+    EXPECT_EQ(toggleComment("/*/", 0, 0, "/*", "*/").text, "/* /*/ */");
 }
 
 TEST(Edit, LinesCommentedAndBack) {
