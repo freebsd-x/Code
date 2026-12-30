@@ -20,6 +20,25 @@ using namespace code;
 
 // ── Opening by name ──
 
+TEST(FindIn, AnyLettersCaseAndWholeKoreanWords) {
+    using code::Wanted;
+    const auto places = [](std::string_view text, Wanted w) {
+        std::vector<code::Hit> out;
+        code::findIn(text, w, "a", out);
+        std::vector<int> at;
+        for (const auto& h : out) at.push_back(h.line * 100 + h.column);
+        return at;
+    };
+    EXPECT_EQ(places("x CAF\u00C9\ncaf\u00E9", {"Caf\u00E9"}), (std::vector<int>{103, 201}));
+    EXPECT_EQ(places("CAF\u00C9\ncaf\u00E9", {"caf\u00E9", true}), (std::vector<int>{201}));
+    EXPECT_EQ(places("\u0414\u0410 \u0434\u0430", {"\u0434\u0430"}).size(), 2u);
+    EXPECT_EQ(places("\uAC00\uB098 \uB098", {"\uB098", false, true}), (std::vector<int>{108}));      // (the one by itself)
+    std::string line(239, 'a');
+    std::vector<code::Hit> out;
+    code::findIn(line + "\uAC00\uB098", {"aaa"}, "a", out);
+    EXPECT_EQ(out.at(0).text, line);                                                                 // cut between letters
+}
+
 TEST(QuickOpen, LettersInOrderAnyCase) {
     EXPECT_GE(fit("xdc", "daemons/xdata/xdata.cc"), 0);
     EXPECT_GE(fit("MAIN", "src/main.cc"), 0);

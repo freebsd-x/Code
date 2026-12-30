@@ -3,6 +3,7 @@
 #pragma once
 
 #include "korean_text.h"
+#include "shared/letter_case.h"
 
 #include <algorithm>
 #include <atomic>
@@ -113,22 +114,22 @@ struct Wanted {
 // Where `wanted` is in one file's text, a hit for each place.
 inline void findIn(std::string_view text, const Wanted& wanted, const std::string& path, std::vector<Hit>& out, size_t most = 2000) {
     if (wanted.text.empty()) return;
-    const auto same = [&](char a, char b) {
-        return wanted.match_case ? a == b : std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b));
-    };
-    const auto word = [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_'; };
+    const std::string low = wanted.match_case ? std::string() : fbx::shared::lowerCase(text);   // (as long as it was)
+    const std::string_view in = wanted.match_case ? text : low;
+    const std::string what = wanted.match_case ? wanted.text : fbx::shared::lowerCase(wanted.text);
+    const auto word = [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || static_cast<unsigned char>(c) >= 0x80; };
     int line = 1;
     size_t line_start = 0;
     for (size_t i = 0; i + wanted.text.size() <= text.size() && out.size() < most; ++i) {
         if (text[i] == '\n') { ++line, line_start = i + 1; continue; }
-        if (!same(text[i], wanted.text[0])) continue;
-        size_t k = 1;
-        while (k < wanted.text.size() && same(text[i + k], wanted.text[k])) ++k;
-        if (k < wanted.text.size()) continue;
+        if (in[i] != what[0] || in.compare(i, what.size(), what) != 0) continue;
+        const size_t k = what.size();
         if (wanted.whole_word && ((i > 0 && word(text[i - 1])) || (i + k < text.size() && word(text[i + k])))) continue;
         size_t end = text.find('\n', i);
         if (end == std::string_view::npos) end = text.size();
-        std::string shown(text.substr(line_start, std::min<size_t>(end - line_start, 240)));
+        size_t cut = line_start + std::min<size_t>(end - line_start, 240);
+        while (cut < end && cut > line_start && (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80) --cut;   // (between letters)
+        std::string shown(text.substr(line_start, cut - line_start));
         if (!shown.empty() && shown.back() == '\r') shown.pop_back();
         out.push_back({path, line, static_cast<int>(i - line_start) + 1, std::move(shown)});
         i += k - 1;
