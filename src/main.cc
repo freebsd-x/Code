@@ -25,6 +25,7 @@
 #include "shared/icons.h"
 
 #include <xkit/app_settings.h>
+#include <xkit/kept_aside.h>
 #include <xkit/line_ends.h>
 #include <xkit/application.h>
 #include <xkit/component.h>
@@ -42,6 +43,7 @@
 #include <chrono>
 #include <cstring>
 #include <deque>
+#include <format>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -74,6 +76,7 @@ struct Doc {
     std::optional<std::string> before;                // as the last commit has it
     std::string before_of;                            // which commit was asked
     MultilineTextInputWidget::Session kept;           // while another tab shows
+    Aside aside;                                      // its copy, while it isn't saved
 };
 using DocPtr = std::shared_ptr<Doc>;
 
@@ -104,6 +107,7 @@ public:
             const DocPtr d = shown();
             if (!at_all_) others_.clear();
             if (!d) return;
+            d->aside.touch();
             setState([&] { d->edited = text != d->saved; });
             markLines();
         });
@@ -150,7 +154,12 @@ public:
 
     // Once the window is there.
     void start() {
-        XApplication::setOnFrame([this] { keepUp(); });
+        (void)aside_.open("com.freebsdx.code");
+        XApplication::setOnFrame([this] { keepUp(), keepAside(false); });
+        XApplication::setOnEnding([this] {
+            if (!closed_) return keepAside(true);
+            for (const DocPtr& d : docs_) aside_.drop(d->aside);     // (each was asked about)
+        });
         XBusClient* bus = XApplication::getBus();
         if (!bus) return;
         bus->OnBroadcast([this](const fbx::shared::XBusMessage& m) {
@@ -176,7 +185,60 @@ public:
 
 private:
     void closing();
+
+    // ── What isn't saved, kept aside for the next time if this one ends without asking ──
+    void keepAside(bool all) {
+        for (const DocPtr& d : docs_) {
+            if (!d->edited) aside_.drop(d->aside);
+            else if (all ? d->aside.due : d->aside.isDue()) (void)aside_.keep(d->aside, {d->path, folder_, noteOf(*d), textOf(d)});
+        }
+        aside_.settle();
+    }
+    // The file as it was when it was read, so that saving asks if it's another by now.
+    [[nodiscard]] static std::string noteOf(const Doc& d) {
+        return std::format("{} {} {} {} {} {}", d.korean ? 1 : 0, d.dos ? 1 : 0, d.stamp.size, d.stamp.seconds, d.stamp.part, static_cast<unsigned long long>(d.stamp.file));
+    }
+    // This project's, each in its file's tab, not saved still. (By its name in the folder that
+    // was given, as any other: never out of it.)
+    void bringBack() {
+        auto lost = aside_.take([this](const Unsaved& u) { return u.place == folder_ && !u.name.empty(); });
+        if (lost.empty()) return;
+        size_t back = 0;
+        for (auto& l : lost) {
+            open(l.unsaved.name);
+            DocPtr d = shown();
+            if (!d || d->path != l.unsaved.name) {               // it's gone from the folder: saving makes it again
+                d = std::make_shared<Doc>();
+                d->path = l.unsaved.name;
+                d->language = syntax::languageOf(d->path, l.unsaved.text);
+                d->step = indentStep(l.unsaved.text, d->path);
+                docs_.push_back(d);
+                show(docs_.size() - 1);
+            } else if (d->edited) {
+                aside_.drop(l.aside);                            // (a second copy of it: the first is there)
+                continue;
+            }
+            int korean = 0, dos = 0;
+            Stamp was;
+            unsigned long long file = 0;
+            if (std::sscanf(l.unsaved.note.c_str(), "%d %d %lld %lld %lld %llu", &korean, &dos, &was.size, &was.seconds, &was.part, &file) == 6) {
+                was.file = static_cast<ino_t>(file);
+                d->korean = korean, d->dos = dos;
+                if (d->stamp.size >= 0) d->stamp = was;
+            }
+            MultilineTextInputWidget::Session s;
+            s.edit.text = std::move(l.unsaved.text);
+            (void)editor_->swapSession(std::move(s));
+            d->aside = std::move(l.aside);
+            setState([&] { d->edited = editor_->text() != d->saved; });
+            markLines();
+            ++back;
+        }
+        if (back) say(tr("Text that wasn't saved the last time is back. Save it to keep it."));
+    }
     // ── The state ──
+    KeptAside aside_;
+    bool closed_ = false;                             // by the person: each file was asked about
     UniqueFd top_;                                    // the project's folder
     std::string folder_;                              // its path, to show
     std::string under_;                               // which folder it is of the one given; "" : that one
@@ -316,12 +378,14 @@ private:
         for (const char* f : {git::kMessage, git::kToAdd, git::kFiles}) (void)::unlinkat(top_.get(), f, 0);   // (a commit cut short)
         lookAtGit();
         LOG_INFO("Code: opened a folder");
+        bringBack();
     }
     void forget() {
         endLooking();
         git_jobs_.clear(), git_job_.reset();
         lib_done_ = nullptr;
         if (XBusClient* bus = XApplication::getBus()) git_.stop(*bus), lib_.stop(*bus), shell_.stop(*bus);
+        for (const DocPtr& d : docs_) aside_.drop(d->aside);
         setState([this] {
             docs_.clear(), active_ = 0, in_field_ = nullptr, tree_.clear(), files_.clear(), hits_.clear(), searched_ = false;
             quick_ = false, naming_ = Naming::None, panel_ = false, problems_.clear(), doing_.clear(), failed_ = false;
@@ -432,6 +496,7 @@ private:
             const auto it = std::find(docs_.begin(), docs_.end(), d);
             if (it == docs_.end()) return;
             const auto i = static_cast<size_t>(it - docs_.begin());
+            aside_.drop(d->aside);
             if (docs_.size() == 1) {
                 (void)editor_->swapSession({});
                 setState([this] { docs_.clear(), active_ = 0, in_field_ = nullptr; });
@@ -1524,6 +1589,7 @@ void Window::closing() {
         askToSave(d, [this, d] { d->dropped = true; closing(); }, [this] { closing(); });
         return;
     }
+    closed_ = true;
     XApplication::closeWindow();
 }
 
