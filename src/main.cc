@@ -239,6 +239,7 @@ private:
     // ── The state ──
     KeptAside aside_;
     bool closed_ = false;                             // by the person: each file was asked about
+    bool reopening_ = false;                          // the last time's tabs, coming back: not kept meanwhile
     UniqueFd top_;                                    // the project's folder
     std::string folder_;                              // its path, to show
     std::string under_;                               // which folder it is of the one given; "" : that one
@@ -378,7 +379,61 @@ private:
         for (const char* f : {git::kMessage, git::kToAdd, git::kFiles}) (void)::unlinkat(top_.get(), f, 0);   // (a commit cut short)
         lookAtGit();
         LOG_INFO("Code: opened a folder");
+        reopening_ = true;                                // (what bringBack shows isn't the list to keep)
         bringBack();
+        reopenTabs();
+    }
+    // ── Its tabs, back where they were (the folder's own, the last one opened) ──
+    // One setting a file (a setting has 215 bytes, and an app 64 of them), and "tabs" says
+    // whose they are, which was in front and how many.
+    static constexpr size_t kTabsKept = 12;
+    void keepTabs() {
+        if (reopening_ || folder_.empty()) return;
+        size_t n = 0, front = 0;
+        for (size_t i = 0; i < docs_.size() && n < kTabsKept; ++i) {
+            const std::string& p = docs_[i]->path;
+            if (p.empty() || p.size() > 215 || std::ranges::any_of(p, [](unsigned char c) { return c < 0x20 || c == 0x7f; })) continue;
+            if (i == active_) front = n;
+            AppSettings::save("tab." + std::to_string(n++), p);
+        }
+        for (size_t i = n; i < kTabsKept; ++i) AppSettings::save("tab." + std::to_string(i), "");
+        AppSettings::save("tabs", n == 0 ? std::string() : std::format("{} {} {}", folderId(), front, n));
+    }
+    void reopenTabs() {
+        AppSettings::load("tabs", [this, id = folderId()](const std::string& v) {
+            char whose[16] = {};
+            unsigned front = 0, n = 0;
+            if (std::sscanf(v.c_str(), "%15s %u %u", whose, &front, &n) != 3 || whose != id || n == 0 || n > kTabsKept || front >= n) {
+                reopening_ = false;
+                return;
+            }
+            auto paths = std::make_shared<std::vector<std::string>>(n);
+            auto left = std::make_shared<unsigned>(n);
+            for (unsigned i = 0; i < n; ++i) {
+                const auto one = [this, paths, left, front, id] { if (--*left == 0) reopened(*paths, front, id); };
+                AppSettings::load("tab." + std::to_string(i), [paths, i, one](const std::string& p) { (*paths)[i] = p, one(); }, one);
+            }
+        }, [this] { reopening_ = false; });
+    }
+    void reopened(const std::vector<std::string>& paths, unsigned front, const std::string& id) {
+        reopening_ = false;
+        if (id != folderId() || !top_) return;            // (another folder by now)
+        const auto open_now = [this](const std::string& p) { return std::ranges::any_of(docs_, [&](const DocPtr& d) { return d->path == p; }); };
+        std::vector<std::string> gone;
+        const size_t was = docs_.size();
+        reopening_ = true;
+        for (const auto& p : paths) {
+            if (p.empty() || open_now(p)) continue;        // (one not saved is back already)
+            if (p.find("..") != std::string::npos || p.front() == '/' || stampOf(top_.get(), p).size < 0) { gone.push_back(nameOf(p)); continue; }
+            open(p);
+        }
+        reopening_ = false;
+        for (size_t i = 0; i < docs_.size(); ++i)
+            if (front < paths.size() && docs_[i]->path == paths[front]) { show(i); break; }
+        if (gone.size() == 1) say(trf("{0} isn't there any more, so it wasn't opened again.", {gone.front()}));
+        else if (gone.size() > 1) say(trf("{0} files that were open aren't there any more.", {std::to_string(gone.size())}));
+        if (docs_.size() > was) LOG_INFO("Code: {} tabs back", docs_.size() - was);
+        keepTabs();
     }
     void forget() {
         endLooking();
@@ -483,6 +538,7 @@ private:
         });
         colour();
         askBefore(shown()), markLines();
+        keepTabs();
     }
     void colour() {
         const DocPtr d = shown();
@@ -500,13 +556,14 @@ private:
             if (docs_.size() == 1) {
                 (void)editor_->swapSession({});
                 setState([this] { docs_.clear(), active_ = 0, in_field_ = nullptr; });
-                return;
+                return keepTabs();
             }
             if (i == active_) show(i + 1 < docs_.size() ? i + 1 : i - 1);
             setState([&] {
                 docs_.erase(docs_.begin() + static_cast<std::ptrdiff_t>(i));
                 if (active_ > i) --active_;
             });
+            keepTabs();
         };
         if (!d->edited) return remove();
         show(at);
